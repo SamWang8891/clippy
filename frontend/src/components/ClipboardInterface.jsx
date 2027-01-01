@@ -262,12 +262,12 @@ export function ClipboardInterface() {
                 await new Promise((resolve) => { setTimeout(resolve, wait); });
                 continue;
             }
-            const current = replay(data, heardRef.current);
+            const {session: current, newestOrder} = replay(data, heardRef.current);
             heardRef.current = null;
             setSession(current);
             setUsers(current.users);
             setBlocks(current.blocks);
-            newestOrderRef.current = {version: current.order_version, order: null};
+            newestOrderRef.current = newestOrder;
             return;
         }
     }, [sessionData, leaveOnServerVerdict]);

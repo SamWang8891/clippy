@@ -69,19 +69,33 @@ export function sessionAfter(session, event) {
     }
 }
 
-/** A session as the server sent it, brought up to date with `events`, which
- * arrived while it was being read. */
+/**
+ * A session as the server sent it, brought up to date with `events`, which
+ * arrived while it was being read, and the newest order known for its blocks.
+ *
+ * The order is settled last, from the newest one read or heard. It may name a
+ * block that is not there: one whose delete was heard and whose undo, though
+ * the reply had it, is still on its way, and will need its place.
+ */
 export function replay(data, events) {
     let session = data;
-    let {users, blocks, order_version: version} = data;
+    let {users, blocks} = data;
+    let newestOrder = {version: data.order_version, order: data.blocks.map((b) => b.id)};
     for (const event of events) {
         session = sessionAfter(session, event);
         users = usersAfter(users, event);
         blocks = blocksAfter(blocks, event);
-        if (event.order && event.version > version) {
-            version = event.version;
-            blocks = applyOrder(blocks, event.order);
+        if (event.order && event.version > newestOrder.version) {
+            newestOrder = {version: event.version, order: event.order};
         }
     }
-    return {...session, users, blocks, order_version: version};
+    return {
+        session: {
+            ...session,
+            users,
+            blocks: applyOrder(blocks, newestOrder.order),
+            order_version: newestOrder.version,
+        },
+        newestOrder,
+    };
 }

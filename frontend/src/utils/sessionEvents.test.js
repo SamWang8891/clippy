@@ -1,7 +1,7 @@
 // node --test src/utils/sessionEvents.test.js
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {replay} from './sessionEvents.js';
+import {applyOrder, blocksAfter, replay} from './sessionEvents.js';
 
 const block = (id, revision = 0) => ({id, revision, content: `${id}${revision}`});
 const snapshot = (extra = {}) => ({
@@ -13,7 +13,7 @@ const snapshot = (extra = {}) => ({
 const ids = (data) => data.blocks.map((b) => b.id);
 
 test('what happened after the session was read is not lost to it', () => {
-    const data = replay(snapshot(), [
+    const {session: data} = replay(snapshot(), [
         {type: 'block_created', block: block('c')},
         {type: 'block_deleted', block_id: 'a'},
         {type: 'block_updated', block: block('b', 1)},
@@ -37,11 +37,11 @@ test('what the session already held when it was read changes nothing', () => {
         {type: 'block_created', block: block('c')},
         {type: 'blocks_reordered', order: ['c', 'b'], version: 4},
         {type: 'user_joined', user: now.users[1]},
-    ]), now);
+    ]).session, now);
 });
 
 test('the newest order wins, whether it was read or heard', () => {
-    const moved = replay(snapshot(), [
+    const {session: moved, newestOrder} = replay(snapshot(), [
         {type: 'blocks_reordered', order: ['b', 'a'], version: 4},
         {type: 'block_created', block: block('c')},
         {type: 'block_restored', block: block('d'), order: ['d', 'b', 'a', 'c'], version: 5},
@@ -49,6 +49,25 @@ test('the newest order wins, whether it was read or heard', () => {
     ]);
     assert.deepEqual(ids(moved), ['d', 'b', 'a', 'c']);
     assert.equal(moved.order_version, 5);
+    assert.deepEqual(newestOrder, {version: 5, order: ['d', 'b', 'a', 'c']});
+});
+
+// The reply holds the block back in its place already. Taken out again for the
+// delete, it came back at the end, and no later order was there to move it.
+test('a delete and its undo that were both read already leave the block in its place', () => {
+    const now = snapshot({blocks: [block('x'), block('a'), block('b')], order_version: 4});
+    const deleted = {type: 'block_deleted', block_id: 'x'};
+    const restored = {type: 'block_restored', block: block('x'), order: ['x', 'a', 'b'], version: 4};
+    assert.deepEqual(replay(now, [deleted, restored]).session, now);
+
+    // The same with a later move read but not heard yet.
+    const later = {...now, order_version: 5};
+    assert.deepEqual(replay(later, [deleted, restored]).session, later);
+
+    // And with the undo itself still on its way: it has the order to go by.
+    const {session, newestOrder} = replay(now, [deleted]);
+    assert.deepEqual(ids(session), ['a', 'b']);
+    assert.deepEqual(ids({blocks: applyOrder(blocksAfter(session.blocks, restored), newestOrder.order)}), ['x', 'a', 'b']);
 });
 
 test('the data that was read is left as it was', () => {
