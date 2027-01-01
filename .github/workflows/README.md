@@ -48,9 +48,13 @@ Produces the "download and run" bundle for self-hosters:
 3. Stages `docker/`: `backend/.env.example` → `docker/backend/.env`,
    `.env.example` → `.env`, a `docker/frontend/config.json` with an empty URL,
    plus the built frontend and `app.py`.
-4. Deletes `backend/`, `frontend/`, `.github/`, `logo/`, moves the rest into
-   `clippy/`, zips it.
-5. Publishes a release tagged `v<version>` with `release.zip` attached.
+4. Points `docker-compose.yaml` at the published `:v<version>` image in place of
+   its `build:`, since the bundle leaves out the sources that builds from. The
+   image comes from `docker_publish.yaml` on the same push, so for a few minutes
+   the release can be ahead of it.
+5. Deletes `backend/`, `frontend/`, `.github/`, `logo/`, and what only works with
+   them (`Dockerfile`, `local-deploy.sh`), moves the rest into `clippy/`, zips it.
+6. Publishes a release tagged `v<version>` with `release.zip` attached.
 
 > The staged config must be **JSON named `config.json`** — the frontend does
 > `fetch('/config.json')` then `response.json()` (`frontend/src/utils/config.js`).

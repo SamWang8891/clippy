@@ -48,6 +48,17 @@ jobs:
           cp backend/requirements.txt docker/backend/
           mkdir -p docker/backend/uploads
 
+      # The bundle carries no sources, which is what the Dockerfile builds from,
+      # so its compose file runs the image docker_publish.yaml pushes for this
+      # same version. ${VAR,,}: see there.
+      - name: Run the published image instead of building one
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:v${{ steps.version.outputs.version }}"
+          sed -i "/^    build:\$/,/^      dockerfile:/c\\    image: $IMAGE" docker-compose.yaml
+          grep -qxF "    image: $IMAGE" docker-compose.yaml
+          if grep -q "build:" docker-compose.yaml; then exit 1; fi
+          docker compose config -q
+
       - name: Clean up backup files
         run: |
           find . -name "*.bak" -delete
@@ -55,7 +66,7 @@ jobs:
       - name: Prepare Release Structure
         run: |
           mkdir clippy
-          rm -rf backend/ frontend/ .github/ logo/ build.sh
+          rm -rf backend/ frontend/ .github/ logo/ Dockerfile .dockerignore local-deploy.sh
           shopt -s extglob dotglob
           mv !(clippy) clippy/
 
