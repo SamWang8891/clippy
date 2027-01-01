@@ -16,8 +16,8 @@ echo "==> Building frontend"
 (cd frontend && npm install && npm run build)
 
 echo "==> Preparing docker/ directories"
-# Not data/: the rooms in there carry over, and on Linux it is not ours to delete.
-find docker/backend -mindepth 1 ! -name '.gitkeep' ! -path 'docker/backend/data' ! -path 'docker/backend/data/*' -delete
+# Not data/: the rooms in there carry over, and on Linux it may not even be ours to read.
+find docker/backend -mindepth 1 -maxdepth 1 ! -name '.gitkeep' ! -name 'data' -exec rm -rf {} +
 find docker/frontend -mindepth 1 ! -name '.gitkeep' -delete
 
 cp backend/.env.example docker/backend/.env
