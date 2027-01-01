@@ -77,6 +77,8 @@ bash setup.sh
 
 The script will prompt you for the base URL, port, upload size limit, and connection ID length, then start the service.
 
+Anywhere but `http://localhost`, Clippy has to be served over HTTPS, for instance from a reverse proxy in front of it: browsers only allow the encryption it relies on in a secure context.
+
 To build from source instead, see [Local Development](#local-development-).
 
 ---
@@ -110,7 +112,7 @@ npm install
 npm run dev
 ```
 
-Vite's dev server proxies `/api`, `/ws`, and `/r/` to the backend at `localhost:8123`.
+Vite's dev server proxies `/api`, `/ws`, `/r/`, and `/u/` to the backend at `localhost:8123`.
 
 The FastAPI docs are available at `http://localhost:8123/api/v2/docs`.
 

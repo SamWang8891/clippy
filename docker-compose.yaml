@@ -8,6 +8,10 @@ services:
       dockerfile: Dockerfile
     volumes:
       - ./docker/backend:/app
+      # The image runs as an unprivileged user, which on Linux may not write to
+      # the folder above: it belongs to whoever ran the script. A new volume
+      # takes its owner from the image.
+      - clippy-dev-data:/app/data
     env_file:
       - ./docker/backend/.env
     environment:
@@ -38,6 +42,9 @@ services:
     restart: unless-stopped
     depends_on:
       - python-app
+
+volumes:
+  clippy-dev-data:
 
 networks:
   clippy_net:

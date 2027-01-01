@@ -7,9 +7,9 @@ label). No workflow here exposes secrets to code from a fork — see
 
 | Workflow | Triggers | Does |
 |---|---|---|
-| [`check_version.yaml`](check_version.yaml) | PR → `main`, push → `main`/`dev` | Fails if the version string disagrees across the 7 files carrying it, and on PRs if it wasn't bumped |
+| [`check_version.yaml`](check_version.yaml) | PR → `main`, push → `main`/`dev` | Fails if the version string disagrees across the 5 files it checks, and on PRs if it wasn't bumped |
 | [`create_release.yaml`](create_release.yaml) | push → `main` | Builds the frontend, assembles the self-host bundle, publishes a GitHub Release with `release.zip` |
-| [`docker_publish.yaml`](docker_publish.yaml) | push → `main` | Builds and pushes the image to GHCR, deploys it to EC2 over SSM, verifies the site is serving |
+| [`docker_publish.yaml`](docker_publish.yaml) | push → `main`/`dev`, manual | Builds and pushes the image to GHCR; on `main` also deploys it to EC2 over SSM and verifies the site is serving |
 
 `create_release.yaml` and `docker_publish.yaml` both fire on the same push to
 `main` and run independently: one produces the downloadable bundle, the other
@@ -19,19 +19,18 @@ updates the live deployment.
 
 ## `check_version.yaml`
 
-The version is duplicated in seven places, so this asserts they agree:
+The version is duplicated, so this asserts that these agree:
 
 - `backend/pyproject.toml` — the source of truth the others are compared against
 - `backend/app.py` (the `FastAPI(version=...)` argument)
-- `frontend/package.json`
-- `frontend/src/components/Menu.jsx` (`APP_VERSION`)
-- `frontend/src/App.jsx` (the footer string)
+- `frontend/package.json` — what the UI shows, by way of `vite.config.js`
 - `README.md` and `README.zh-TW.md` (the shields.io badge)
 
 On pull requests it additionally requires the new version to sort strictly above
 the base branch's (`sort -V`).
 
-**Bumping a version means editing all seven.** The greps are positional, so
+**Bumping a version means editing all five**, and the two lockfiles that repeat
+it, `backend/uv.lock` and `frontend/package-lock.json`. The greps are positional, so
 reformatting any of those lines breaks the check even when the value is correct —
 `backend/app.py` is matched on `version="`, and would silently produce a
 multi-line value if a second occurrence were ever introduced.
@@ -47,17 +46,17 @@ Produces the "download and run" bundle for self-hosters:
 1. Reads the version from `backend/pyproject.toml`.
 2. `npm install && npm run build` in `frontend/`.
 3. Stages `docker/`: `backend/.env.example` → `docker/backend/.env`,
-   `.env.example` → `.env`, `frontend/public/config.example.json` →
-   `docker/frontend/config.json`, plus the built frontend and `app.py`.
+   `.env.example` → `.env`, a `docker/frontend/config.json` with an empty URL,
+   plus the built frontend and `app.py`.
 4. Deletes `backend/`, `frontend/`, `.github/`, `logo/`, moves the rest into
    `clippy/`, zips it.
 5. Publishes a release tagged `v<version>` with `release.zip` attached.
 
 > The staged config must be **JSON named `config.json`** — the frontend does
 > `fetch('/config.json')` then `response.json()` (`frontend/src/utils/config.js`).
-> A YAML file, or JSON under another name, fails silently: the fetch errors, the
-> app falls back to `http://localhost:8123`, and the bundle looks fine until
-> someone actually runs it.
+> A YAML file, or JSON under another name, fails silently: the app falls back to
+> the origin it was served from, which is also what an empty URL means. That is
+> right behind the bundled nginx, and wrong for a backend somewhere else.
 
 Secrets: **none beyond the automatic `GITHUB_TOKEN`**.
 Permissions: `contents: write`, to create the release.

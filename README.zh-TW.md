@@ -77,6 +77,8 @@ bash setup.sh
 
 腳本會引導你設定 URL、連接埠、上傳大小限制和連線 ID 長度，然後啟動服務。
 
+除了 `http://localhost` 以外，Clippy 都必須透過 HTTPS 提供服務（例如在前面架設反向代理），因為瀏覽器只在安全環境下開放它所需的加密功能。
+
 若要從原始碼建構，請參考 [本地開發](#本地開發-)。
 
 ---
@@ -110,7 +112,7 @@ npm install
 npm run dev
 ```
 
-Vite 開發伺服器會自動將 `/api`、`/ws` 和 `/r/` 代理到後端 `localhost:8123`。
+Vite 開發伺服器會自動將 `/api`、`/ws`、`/r/` 和 `/u/` 代理到後端 `localhost:8123`。
 
 FastAPI 說明文件位於 `http://localhost:8123/api/v2/docs`。
 
