@@ -36,17 +36,8 @@ import {Notification} from './Notification';
 import {SHOWS_UNDO_BAR, UndoBar} from './UndoBar';
 import {storeName} from './SessionEntry';
 import {NO_PASSWORD_MANAGERS} from '../utils/autofill';
+import {applyOrder, blocksAfter, replay, sessionAfter, usersAfter} from '../utils/sessionEvents';
 import './ClipboardInterface.css';
-
-/**
- * The blocks in `order`. Any it does not mention go last in their current
- * order, so a block that arrived while a drag was under way is never dropped.
- */
-function applyOrder(blocks, order) {
-    const rank = new Map(order.map((id, i) => [id, i]));
-    const ranked = blocks.filter((b) => rank.has(b.id)).sort((a, b) => rank.get(a.id) - rank.get(b.id));
-    return [...ranked, ...blocks.filter((b) => !rank.has(b.id))];
-}
 
 // The block a block sits right after — what the server takes as its anchor.
 const anchorOf = (ids, id) => ids[ids.indexOf(id) - 1] ?? null;
@@ -87,12 +78,6 @@ function easeListHeight(frame, list, easesRef) {
     return () => observer.disconnect();
 }
 
-// The blocks with a restored one back among them, in `order` when given.
-function withRestored(blocks, block, order) {
-    const all = blocks.some((b) => b.id === block.id) ? blocks : [...blocks, block];
-    return order ? applyOrder(all, order) : all;
-}
-
 // Keep `heard` if it is newer than the order in `ref`, by the server's move
 // count: replies and broadcasts travel separately, so either can land late.
 function noteOrder(ref, heard) {
@@ -120,9 +105,6 @@ const FOLD_TIMING = {duration: 0.26, ease: [0.3, 0, 0.2, 1]};
 // A session that could not be read is asked for again, ever less often.
 const LOAD_RETRY_BASE_MS = 1000;
 const LOAD_RETRY_MAX_MS = 15000;
-// Events that arrive while the session is being read may be newer than what was
-// read; it is read again, but a busy room cannot keep that up for ever.
-const MAX_REREADS = 3;
 // Longer than a fold, in case the composer was gone before a save landed and
 // no fold is left to say it has finished.
 const HOLD_FALLBACK_MS = 400;
@@ -184,9 +166,9 @@ export function ClipboardInterface() {
     const usersRef = useRef(users);
     const notificationTimerRef = useRef(null);
     // The latest load of the session, which earlier ones make way for, and the
-    // number of events heard.
+    // events heard while it is out; null when none is.
     const loadRef = useRef(0);
-    const eventsRef = useRef(0);
+    const heardRef = useRef(null);
     const dragAnchorRef = useRef(null);
     // Our moves still on the wire, and the newest order the server has told of.
     // Each broadcast carries the whole order as of its own move, so showing one
@@ -258,13 +240,14 @@ export function ClipboardInterface() {
     // Reads the session and shows it, trying until it can: a request lost on
     // the way in used to leave the spinner up for good. Called on opening,
     // whenever the socket opens or cannot be had, and to undo a refused move.
+    // The reply may be older than events that overtook it, so those are laid
+    // over it: put up as it came, it took new blocks off the page again.
     const loadSession = useCallback(async () => {
         loadRef.current += 1;
         const load = loadRef.current;
         let failures = 0;
-        let rereads = 0;
         while (load === loadRef.current) {
-            const heard = eventsRef.current;
+            heardRef.current = [];
             let data = null;
             try {
                 data = await getSession(sessionData.connection_id, sessionData.user_id);
@@ -279,14 +262,12 @@ export function ClipboardInterface() {
                 await new Promise((resolve) => { setTimeout(resolve, wait); });
                 continue;
             }
-            if (eventsRef.current !== heard && rereads < MAX_REREADS) {
-                rereads += 1;
-                continue;
-            }
-            setSession(data);
-            setUsers(data.users);
-            setBlocks(data.blocks);
-            newestOrderRef.current = {version: data.order_version, order: null};
+            const current = replay(data, heardRef.current);
+            heardRef.current = null;
+            setSession(current);
+            setUsers(current.users);
+            setBlocks(current.blocks);
+            newestOrderRef.current = {version: current.order_version, order: null};
             return;
         }
     }, [sessionData, leaveOnServerVerdict]);
@@ -317,49 +298,34 @@ export function ClipboardInterface() {
     }, []);
 
     const handleWebSocketMessage = useCallback((message) => {
-        eventsRef.current += 1;
-        // Before the first load there is no session to change; the load is read
-        // again for having heard this meanwhile.
-        const patchSession = (patch) => setSession((prev) => prev && {...prev, ...patch});
+        heardRef.current?.push(message);
+        // The block our own save made waits with the composer; see heldRef.
+        const isHeld = message.type === 'block_created'
+            && Boolean(message.client_ref) && message.client_ref === heldRef.current?.ref;
+        setSession((prev) => prev && sessionAfter(prev, message));
+        setUsers((prev) => usersAfter(prev, message));
+        // AnimatePresence fades a deleted one out while the blocks below slide up.
+        if (!isHeld) setBlocks((prev) => blocksAfter(prev, message));
+        if (heldRef.current) {
+            const {blocks: held} = heldRef.current;
+            // Only what concerns a block already held, or brings in our own.
+            const isNew = message.type === 'block_created' || message.type === 'block_restored';
+            if (isHeld || !isNew) heldRef.current = {...heldRef.current, blocks: blocksAfter(held, message)};
+        }
+
         switch (message.type) {
             case 'user_joined':
-                // Guard against a duplicate if the initial load lands after the
-                // event that announced the same user.
-                setUsers((prev) => prev.some((u) => u.id === message.user.id)
-                    ? prev
-                    : [...prev, message.user]);
                 showNotification(`${message.user.name} joined`);
                 break;
 
             case 'user_left': {
                 const leftUser = usersRef.current.find((u) => u.id === message.user_id);
                 if (leftUser) showNotification(`${leftUser.name} left`);
-                setUsers((prev) => prev.filter((u) => u.id !== message.user_id));
                 break;
             }
 
-            case 'user_renamed':
-                setUsers((prev) => prev.map((u) => u.id === message.user_id ? {...u, name: message.name} : u));
-                break;
-
-            case 'block_created':
-                if (message.client_ref && message.client_ref === heldRef.current?.ref) {
-                    heldRef.current = {...heldRef.current, blocks: [...heldRef.current.blocks, message.block]};
-                    break;
-                }
-                // As for users: the load may have brought it already.
-                setBlocks((prev) => prev.some((b) => b.id === message.block.id) ? prev : [...prev, message.block]);
-                break;
-
-            case 'block_deleted':
-                if (heldRef.current) {
-                    heldRef.current = {...heldRef.current, blocks: heldRef.current.blocks.filter((b) => b.id !== message.block_id)};
-                }
-                // AnimatePresence fades it out while the blocks below slide up.
-                setBlocks((prev) => prev.filter((b) => b.id !== message.block_id));
-                break;
-
-            case 'blocks_reordered': {
+            case 'blocks_reordered':
+            case 'block_restored': {
                 noteOrder(newestOrderRef, message);
                 // With moves of ours in flight it waits; persistMove shows the
                 // newest order once they have all landed.
@@ -368,42 +334,13 @@ export function ClipboardInterface() {
                 break;
             }
 
-            case 'block_updated':
-                if (heldRef.current) {
-                    heldRef.current = {...heldRef.current, blocks: heldRef.current.blocks.map((b) => b.id === message.block.id ? message.block : b)};
-                }
-                setBlocks((prev) => prev.map((b) => b.id === message.block.id ? message.block : b));
-                break;
-
-            case 'block_restored': {
-                // Back in its place in one step, unless moves of ours are out.
-                noteOrder(newestOrderRef, message);
-                const order = pendingMovesRef.current === 0 ? newestOrderRef.current.order : null;
-                setBlocks((prev) => withRestored(prev, message.block, order));
-                break;
-            }
-
             case 'host_transferred':
                 // Losing the seat in a room kept to its host ends composing,
                 // as losing editing does below.
                 if (message.new_host_id !== myPublicId && !allowEditRef.current) closeComposer();
-                setUsers((prev) => prev.map((u) => ({...u, is_host: u.id === message.new_host_id})));
-                patchSession({host_id: message.new_host_id});
                 if (message.new_host_id === myPublicId) {
                     showNotification('You are now the host');
                 }
-                break;
-
-            case 'join_permission_changed':
-                patchSession({allow_join: message.allow_join});
-                break;
-
-            case 'curl_permission_changed':
-                patchSession({allow_curl_upload: message.allow_curl_upload});
-                break;
-
-            case 'public_changed':
-                patchSession({is_public: message.is_public});
                 break;
 
             case 'edit_permission_changed':
@@ -411,7 +348,6 @@ export function ClipboardInterface() {
                 // composer came back — empty, focused and scrolled to — the
                 // moment editing was handed out again.
                 if (!message.allow_edit && !isHostRef.current) closeComposer();
-                patchSession({allow_edit: message.allow_edit});
                 break;
 
             case 'session_destroyed':
@@ -772,7 +708,10 @@ export function ClipboardInterface() {
             // The newest order heard, which may be later than this reply.
             noteOrder(newestOrderRef, data);
             const order = pendingMovesRef.current === 0 ? newestOrderRef.current.order : null;
-            setBlocks((prev) => withRestored(prev, data.block, order));
+            setBlocks((prev) => {
+                const all = blocksAfter(prev, {type: 'block_restored', block: data.block});
+                return order ? applyOrder(all, order) : all;
+            });
         });
     };
 

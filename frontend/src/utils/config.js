@@ -17,6 +17,14 @@ export function cleanUrl(value) {
 }
 
 /**
+ * What a `config.json` settles on: the URL it names, or `origin` when it gives
+ * an empty one, which is a choice too. Null when it makes none.
+ */
+export function configuredUrl(config, origin) {
+    return typeof config?.url === 'string' ? cleanUrl(config.url) || origin : null;
+}
+
+/**
  * Resolve the backend URL once; every later call gets the same promise.
  */
 export function initConfig() {
@@ -43,8 +51,7 @@ async function resolveBackendUrl() {
         try {
             const response = await fetch(source);
             if (!response.ok) continue;
-            const config = await response.json();
-            const url = cleanUrl(config?.url);
+            const url = configuredUrl(await response.json(), window.location.origin);
             if (url) {
                 backendUrl = url;
                 console.log('Backend URL loaded from config.json:', backendUrl);
