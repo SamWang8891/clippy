@@ -1,17 +1,22 @@
 version: "3.8"
 name: clippy
 services:
-  python-app:
-    container_name: clippy-python
-    build:
-      context: .
-      dockerfile: Dockerfile
+  # Runs once, before the app. The app is unprivileged, and on Linux may not
+  # write to the folder below: that belongs to whoever made it, and what an
+  # older image saved there belongs to root.
+  data-owner:
+    build: .
+    user: root
+    command: [ "sh", "-c", "mkdir -p /app/data && chown -R nginx:nginx /app/data" ]
     volumes:
       - ./docker/backend:/app
-      # The image runs as an unprivileged user, which on Linux may not write to
-      # the folder above: it belongs to whoever ran the script. A new volume
-      # takes its owner from the image.
-      - clippy-dev-data:/app/data
+    network_mode: none
+
+  python-app:
+    container_name: clippy-python
+    build: .
+    volumes:
+      - ./docker/backend:/app
     env_file:
       - ./docker/backend/.env
     environment:
@@ -20,6 +25,9 @@ services:
       TRUSTED_PROXIES: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
     expose:
       - "8123"
+    depends_on:
+      data-owner:
+        condition: service_completed_successfully
     networks:
       - clippy_net
     restart: unless-stopped
@@ -43,9 +51,6 @@ services:
     restart: unless-stopped
     depends_on:
       - python-app
-
-volumes:
-  clippy-dev-data:
 
 networks:
   clippy_net:

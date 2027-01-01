@@ -54,8 +54,7 @@ jobs:
       - name: Run the published image instead of building one
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:v${{ steps.version.outputs.version }}"
-          sed -i "/^    build:\$/,/^      dockerfile:/c\\    image: $IMAGE" docker-compose.yaml
-          grep -qxF "    image: $IMAGE" docker-compose.yaml
+          sed -i "s|^    build: \.\$|    image: $IMAGE|" docker-compose.yaml
           if grep -q "build:" docker-compose.yaml; then exit 1; fi
           docker compose config -q
 
