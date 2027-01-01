@@ -1137,21 +1137,20 @@ def test_raw_links_saved_without_an_offset_still_expire(client):
     assert client.get(url).status_code == 410
 
 
-def _post_chunks(app, path, chunks, headers=()):
+def _post_pieces(app, path, pieces, headers=()):
     """POST a body piece by piece, as a server hands it to the app; the test
-    client reads the whole of it first. Returns the status and the number of
-    pieces the app took. ``chunks`` None never ends."""
+    client reads the whole of it first. ``pieces`` may never end. Returns the
+    status, the reply and how many pieces were taken."""
     import asyncio
-    import itertools
 
-    taken, sent = 0, []
-    left = itertools.count() if chunks is None else iter(range(chunks - 1, -1, -1))
+    taken, sent, left = 0, [], iter(pieces)
+    ahead = next(left, None)
 
     async def receive():
-        nonlocal taken
-        more = next(left) != 0 or chunks is None
+        nonlocal taken, ahead
+        piece, ahead = ahead, next(left, None)
         taken += 1
-        return {"type": "http.request", "body": b"x" * 65536, "more_body": more}
+        return {"type": "http.request", "body": piece or b"", "more_body": ahead is not None}
 
     async def send(message):
         sent.append(message)
@@ -1162,28 +1161,45 @@ def _post_chunks(app, path, chunks, headers=()):
         "server": ("test", 80), "headers": [(b"host", b"test"), *headers],
     }
     asyncio.run(app(scope, receive, send))
-    return sent[0]["status"], taken
+    return sent[0]["status"], b"".join(m.get("body", b"") for m in sent[1:]), taken
+
+
+def _form(fields, file=None):
+    """A multipart body, its parts in the order given; ``file`` goes last."""
+    parts = [b'--b\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n' % (k.encode(), v.encode())
+             for k, v in fields.items()]
+    if file is not None:
+        parts.append(b'--b\r\nContent-Disposition: form-data; name="file"; filename="a.bin"\r\n\r\n%s\r\n' % file)
+    return b"".join(parts) + b"--b--\r\n"
 
 
 JSON = (b"content-type", b"application/json")
 MULTIPART = (b"content-type", b"multipart/form-data; boundary=b")
+URLENCODED = (b"content-type", b"application/x-www-form-urlencoded")
+UPLOADS = ("/api/v2/block/upload", "/api/v2/block/replace", "/api/v2/raw/file")
+PIECE = b"x" * 65536
 
 
 def test_request_bodies_are_bounded_before_anyone_is_asked_who_they_are(client, monkeypatch):
     """FastAPI reads the whole body before a handler can refuse it, so a
     stranger could fill memory with JSON, or the temp disk with a file."""
+    import itertools
+
     import app as app_module
 
-    monkeypatch.setattr(app_module, "MAX_FILE_SIZE", 1024)
     monkeypatch.setattr(app_module, "DRAIN_BYTES", 1024 * 1024)
-    for path in ("/api/v2/block/upload", "/api/v2/block/replace", "/api/v2/raw/file"):
-        r = client.post(path, data={"connection_id": "nobody", "user_id": "x", "block_id": "x"},
-                        files={"file": ("big.bin", b"x" * (3 * 1024 * 1024))})
-        assert r.status_code == 413, path
-    # No declared length, and no end: it is hung up on all the same.
-    for path, kind in (("/api/v2/session/create", JSON), ("/u/nobody", MULTIPART)):
-        status, taken = _post_chunks(app_module.app, path, None, [kind])
-        assert status in (404, 413) and taken < 64, path
+    field = b'--b\r\nContent-Disposition: form-data; name="n"\r\n\r\n' + PIECE + b"\r\n"
+    endless = {
+        ("/api/v2/session/create", JSON): (413, PIECE),
+        ("/u/nobody", MULTIPART): (404, PIECE),
+        # An upload's larger allowance is for its file. Fields, and a form that
+        # is not multipart at all, are held in memory.
+        ("/api/v2/block/upload", MULTIPART): (413, field),
+        ("/api/v2/block/upload", URLENCODED): (413, PIECE),
+    }
+    for (path, kind), (expected, piece) in endless.items():
+        status, _, taken = _post_pieces(app_module.app, path, itertools.repeat(piece), [kind])
+        assert status == expected and taken < 64, (path, kind)
 
 
 def test_a_refused_body_is_read_to_its_end(client):
@@ -1191,8 +1207,85 @@ def test_a_refused_body_is_read_to_its_end(client):
     found its connection reset and told the user 502 instead."""
     import app as app_module
 
-    for length in ((), ((b"content-length", str(64 * 65536).encode()),)):
-        assert _post_chunks(app_module.app, "/api/v2/session/create", 64, [JSON, *length]) == (413, 64)
+    for length in ((), ((b"content-length", str(64 * len(PIECE)).encode()),)):
+        status, _, taken = _post_pieces(app_module.app, "/api/v2/session/create", [PIECE] * 64, [JSON, *length])
+        assert (status, taken) == (413, 64)
+
+
+def _spooled(monkeypatch):
+    """Records the bytes of every uploaded file put aside for a handler."""
+    from tempfile import SpooledTemporaryFile
+
+    import starlette.formparsers
+
+    written = []
+
+    class Recorder(SpooledTemporaryFile):
+        def write(self, data):
+            written.append(len(data))
+            return super().write(data)
+
+    monkeypatch.setattr(starlette.formparsers, "SpooledTemporaryFile", Recorder)
+    return written
+
+
+def test_an_upload_is_checked_before_its_file_is_taken(client, monkeypatch):
+    """Anyone could have a whole file put on the temp disk, for a room that did
+    not even exist, and only then be refused."""
+    import json
+
+    import app as app_module
+
+    written = _spooled(monkeypatch)
+    host = _create_session(client)
+    cid = host["connection_id"]
+    reader = _join(client, cid)
+    refused = {
+        ("nobody", "x"): (404, "Session not found"),
+        (cid, "x"): (403, "User not in session"),
+        (cid, reader["user_id"]): (403, "This connection is read-only"),
+    }
+    for path in UPLOADS:
+        for (connection_id, user_id), (expected, message) in refused.items():
+            form = _form({"connection_id": connection_id, "user_id": user_id, "block_id": "x"}, PIECE * 8)
+            pieces = [form[i:i + 50_000] for i in range(0, len(form), 50_000)]
+            status, body, taken = _post_pieces(app_module.app, path, pieces, [MULTIPART])
+            assert (status, json.loads(body)["message"]) == (expected, message), path
+            assert (sum(written), taken) == (0, len(pieces)), path
+
+    # The host's goes through, however the pieces happen to fall.
+    form = _form({"connection_id": cid.upper(), "user_id": host["user_id"]}, b"y" * 500)
+    for size in (1, 7, len(form)):
+        pieces = [form[i:i + size] for i in range(0, len(form), size)]
+        assert _post_pieces(app_module.app, UPLOADS[0], pieces, [MULTIPART])[0] == 200, size
+    assert sum(written) == 3 * 500
+
+
+def test_an_upload_may_be_larger_than_any_other_request(client, monkeypatch):
+    import app as app_module
+
+    host = _create_session(client)
+    monkeypatch.setattr(app_module, "MAX_FILE_SIZE", 2 * 1024 * 1024)
+    ids = {"connection_id": host["connection_id"], "user_id": host["user_id"]}
+
+    def upload(size):
+        return client.post(UPLOADS[0], data=ids, files={"file": ("big.bin", b"x" * size)}).status_code
+
+    assert upload(2 * 1024 * 1024) == 200
+    assert upload(2 * 1024 * 1024 + 1) == 413
+    assert upload(4 * 1024 * 1024) == 413
+
+
+def test_a_file_sent_ahead_of_its_fields_says_what_is_wrong(client):
+    import json
+
+    import app as app_module
+
+    host = _create_session(client)
+    last = _form({"connection_id": host["connection_id"], "user_id": host["user_id"]})
+    form = _form({}, b"y").removesuffix(b"--b--\r\n") + last
+    status, body, _ = _post_pieces(app_module.app, UPLOADS[0], [form], [MULTIPART])
+    assert status == 400 and "before the file" in json.loads(body)["message"]
 
 
 def test_uploads_reserve_their_own_size_not_the_whole_allowance(client, monkeypatch):

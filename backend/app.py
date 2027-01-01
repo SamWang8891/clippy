@@ -37,6 +37,8 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
+from python_multipart.exceptions import FormParserError
+from python_multipart.multipart import MultipartParser, parse_options_header
 
 # Load environment variables
 load_dotenv()
@@ -230,7 +232,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Routes that take a file. Everything else under the API is small JSON.
+# Routes that take a file, from a member who may edit.
 UPLOAD_PATHS = frozenset({"/api/v2/block/upload", "/api/v2/block/replace", "/api/v2/raw/file"})
 # Room for the multipart boundaries and form fields around a file.
 MULTIPART_OVERHEAD = 1024 * 1024
@@ -240,23 +242,98 @@ MULTIPART_OVERHEAD = 1024 * 1024
 DRAIN_BYTES = 512 * 1024 * 1024
 
 
+class BodyRefused(HTTPException):
+    """Raised where a handler, or FastAPI for it, is reading the body. An
+    HTTPException, as FastAPI turns anything else raised there into a 400."""
+
+
+@app.exception_handler(BodyRefused)
+async def body_refused(_request: Request, refusal: BodyRefused) -> JSONResponse:
+    return api_response(HTTPStatus(refusal.status_code), refusal.detail)
+
+
 def body_limit(path: str) -> int:
-    """The most a request to ``path`` may send."""
-    if path in UPLOAD_PATHS:
-        return MAX_FILE_SIZE + MULTIPART_OVERHEAD
+    """The most a request to ``path`` may send, leaving aside an uploaded file."""
     if path.startswith("/u/"):
         return MAX_CURL_UPLOAD_BYTES + MULTIPART_OVERHEAD
     # JSON may spend six bytes on one character of text (\u0001).
     return MAX_TEXT_BLOCK_LENGTH * 6 + 64 * 1024
 
 
+class UploadCheck:
+    """Reads the form fields ahead of an uploaded file, as they arrive, and asks
+    of them what the handler will: may this member write here?
+
+    The handler cannot ask in time. It runs once the whole form is in, so anyone
+    could have a file of the largest size put on the temp disk, for a room that
+    did not even exist, before being told no. It still asks again: this looks
+    only at what came before the file.
+    """
+
+    def __init__(self, boundary: bytes):
+        self.passed = False
+        self._at_file = False
+        self._fields: dict[bytes, bytes] = {}
+        self._parser = MultipartParser(boundary, {
+            "on_part_begin": self._part_begin,
+            "on_header_field": self._header_name,
+            "on_header_value": self._header_value,
+            "on_header_end": self._header_end,
+            "on_headers_finished": self._headers_finished,
+            "on_part_data": self._part_data,
+        })
+
+    def _part_begin(self) -> None:
+        self._name = self._value = self._disposition = b""
+
+    def _header_name(self, data: bytes, start: int, end: int) -> None:
+        self._name += data[start:end]
+
+    def _header_value(self, data: bytes, start: int, end: int) -> None:
+        self._value += data[start:end]
+
+    def _header_end(self) -> None:
+        if self._name.lower() == b"content-disposition":
+            self._disposition = self._value
+        self._name = self._value = b""
+
+    def _headers_finished(self) -> None:
+        _, options = parse_options_header(self._disposition)
+        self._field = options.get(b"name", b"")
+        self._at_file = self._at_file or b"filename" in options
+
+    def _part_data(self, data: bytes, start: int, end: int) -> None:
+        if not self._at_file:
+            self._fields[self._field] = self._fields.get(self._field, b"") + data[start:end]
+
+    def feed(self, chunk: bytes) -> BodyRefused | None:
+        """Take the next piece; returns the refusal once there is one."""
+        try:
+            self._parser.write(chunk)
+        except FormParserError:
+            return BodyRefused(HTTPStatus.BAD_REQUEST, "Malformed form")
+        if not self._at_file:
+            return None
+        connection_id, token = (
+            self._fields.get(name, b"").decode(errors="replace") for name in (b"connection_id", b"user_id"))
+        if not connection_id or not token:
+            return BodyRefused(HTTPStatus.BAD_REQUEST, "connection_id and user_id have to come before the file")
+        session = sessions.get(connection_id.lower())
+        if session is None:
+            return BodyRefused(HTTPStatus.NOT_FOUND, "Session not found")
+        reason = write_refusal(session, token)
+        self.passed = reason is None
+        return None if reason is None else BodyRefused(*reason)
+
+
 class BodyLimitMiddleware:
-    """Refuse an oversized body while it is arriving.
+    """Refuse a body while it is arriving, for its size or for its sender.
 
     FastAPI reads the whole of it before a handler runs — JSON into memory, a
     file onto the temp disk — so the checks in there come too late to protect
     either, and need no membership to get past. Bytes are counted as they come:
-    a chunked request declares no length.
+    a chunked request declares no length. Only an upload that has passed
+    UploadCheck gets the allowance a file needs.
     """
 
     def __init__(self, app):
@@ -267,23 +344,37 @@ class BodyLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        limit = body_limit(scope["path"])
-        declared = dict(scope["headers"]).get(b"content-length", b"")
-        oversized = declared.isdigit() and int(declared) > limit
+        headers = dict(scope["headers"])
+        limit = most = body_limit(scope["path"])
+        check = None
+        if scope["path"] in UPLOAD_PATHS:
+            kind, options = parse_options_header(headers.get(b"content-type", b""))
+            if kind == b"multipart/form-data" and options.get(b"boundary"):
+                check = UploadCheck(options[b"boundary"])
+                most = MAX_FILE_SIZE + MULTIPART_OVERHEAD
+        declared = headers.get(b"content-length", b"")
+        oversized = declared.isdigit() and int(declared) > most
         received = 0
 
-        async def counted():
-            nonlocal received
+        async def checked():
+            nonlocal check, limit, received
             message = await receive()
-            received += len(message.get("body", b""))
-            if not oversized and received <= limit:
+            chunk = message.get("body", b"")
+            received += len(chunk)
+            refusal = check.feed(chunk) if check is not None else None
+            if check is not None and check.passed:
+                check, limit = None, most
+            if refusal is None and (oversized or received > limit):
+                allowed = most if oversized else limit
+                refusal = BodyRefused(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"Body too large (max {allowed} bytes)")
+            if refusal is None:
                 return message
             while message.get("more_body") and received < limit + DRAIN_BYTES:
                 message = await receive()
                 received += len(message.get("body", b""))
-            raise HTTPException(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"Body too large (max {limit} bytes)")
+            raise refusal
 
-        await self.app(scope, counted, send)
+        await self.app(scope, checked, send)
 
 
 app.add_middleware(BodyLimitMiddleware)
@@ -1042,19 +1133,25 @@ def new_member() -> tuple[str, str]:
     return secrets.token_urlsafe(32), uuid.uuid4().hex[:12]
 
 
-def edit_denied(session: "Session", token: str) -> JSONResponse | None:
-    """The refusal for a caller who may not change this session's content,
-    or None when they may. Every content-writing endpoint asks this first, and
-    again after every wait: the session may be gone by then, its ID even taken
-    by another, while the object here still knows its members."""
+def write_refusal(session: "Session", token: str) -> tuple[HTTPStatus, str] | None:
+    """Why this caller may not change this session's content, or None when they
+    may. The session may be gone by now, its ID even taken by another, while
+    the object here still knows its members."""
     if sessions.get(session.connection_id) is not session:
-        return api_response(HTTPStatus.NOT_FOUND, "Session not found")
+        return HTTPStatus.NOT_FOUND, "Session not found"
     uid = session.member_id(token)
     if uid is None:
-        return api_response(HTTPStatus.FORBIDDEN, "User not in session")
+        return HTTPStatus.FORBIDDEN, "User not in session"
     if not session.can_edit(uid):
-        return api_response(HTTPStatus.FORBIDDEN, "This connection is read-only")
+        return HTTPStatus.FORBIDDEN, "This connection is read-only"
     return None
+
+
+def edit_denied(session: "Session", token: str) -> JSONResponse | None:
+    """``write_refusal`` as the reply. Every content-writing endpoint asks this
+    first, and again after every wait."""
+    refusal = write_refusal(session, token)
+    return None if refusal is None else api_response(*refusal)
 
 
 def client_address(request: Request) -> str:
