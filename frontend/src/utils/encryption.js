@@ -22,40 +22,27 @@ const KDF_PREFIX = 'clippy-session-v1:';
 const ENCODER = new TextEncoder();
 const DECODER = new TextDecoder();
 
-let sessionKeyBytes = null; // Uint8Array(32)
+// Set as soon as a session is chosen, so anything that needs the key while it is
+// still being derived waits for it rather than failing.
 let cryptoKeyPromise = null; // Promise<CryptoKey>
 
+async function deriveKey(connectionId) {
+    const digest = await crypto.subtle.digest('SHA-256', ENCODER.encode(`${KDF_PREFIX}${connectionId}`));
+    return crypto.subtle.importKey('raw', digest, {name: AES_GCM}, false, ['encrypt', 'decrypt']);
+}
+
+/** Resolves once the key is ready; rejects when it cannot be derived. */
 export async function setSessionKeyFromConnectionId(connectionId) {
-    if (!connectionId) {
-        clearSessionKey();
-        return;
-    }
-    const input = ENCODER.encode(`${KDF_PREFIX}${connectionId}`);
-    const digest = await crypto.subtle.digest('SHA-256', input);
-    sessionKeyBytes = new Uint8Array(digest);
-    cryptoKeyPromise = null; // re-import on next use
+    cryptoKeyPromise = deriveKey(connectionId);
+    await cryptoKeyPromise;
 }
 
 export function clearSessionKey() {
-    sessionKeyBytes = null;
     cryptoKeyPromise = null;
 }
 
-export function hasSessionKey() {
-    return sessionKeyBytes !== null;
-}
-
 async function getCryptoKey() {
-    if (!sessionKeyBytes) throw new Error('Session key not set');
-    if (!cryptoKeyPromise) {
-        cryptoKeyPromise = crypto.subtle.importKey(
-            'raw',
-            sessionKeyBytes,
-            {name: AES_GCM},
-            false,
-            ['encrypt', 'decrypt'],
-        );
-    }
+    if (!cryptoKeyPromise) throw new Error('Session key not set');
     return cryptoKeyPromise;
 }
 

@@ -3,7 +3,7 @@ import {enterSession, getConnectionIdRules, joinSession} from '../utils/api';
 import {useSession} from '../context/SessionContext';
 import {useToast} from '../context/ToastContext';
 import {NO_PASSWORD_MANAGERS} from '../utils/autofill';
-import {idFromLink} from '../utils/idFromLink';
+import {idFromLink, urlSessionId} from '../utils/idFromLink';
 import {PublicSessions} from './PublicSessions';
 import {IconButton} from './IconButton';
 import {ArrowRight} from './animate-ui/icons/arrow-right';
@@ -97,10 +97,18 @@ function ConnectionIdField({inputId, inputRef, value, sanitize, onChange, placeh
 
 export function SessionEntry() {
     const [userName, setUserName] = useState(readStoredName);
-    const [sessionId, setSessionId] = useState('');
     const [error, setError] = useState('');
-    const [loading, setLoading] = useState(false);
+    const [isConnecting, setIsConnecting] = useState(false);
     const [idRules, setIdRules] = useState(DEFAULT_ID_RULES);
+    // The ID this page was opened at, if the server's rules allow it one, and
+    // whether joining it has been answered. It fills the field until the user
+    // types something else.
+    const [pathId] = useState(urlSessionId);
+    const linkedId = pathId?.length === idRules.length ? pathId : null;
+    const [answeredId, setAnsweredId] = useState(null);
+    const [typedId, setSessionId] = useState(null);
+    const sessionId = typedId ?? linkedId ?? '';
+    const loading = isConnecting || (linkedId !== null && linkedId !== answeredId);
     const idInputRef = useRef(null);
     const {setSessionData} = useSession();
     const toast = useToast();
@@ -126,28 +134,20 @@ export function SessionEntry() {
     // a refresh after it expired, must not quietly mint a new room in its
     // place; the ID stays in the field, one press away from creating it.
     useEffect(() => {
-        const pathname = window.location.pathname;
-        const urlSessionId = pathname.replace('/', '').trim().toLowerCase();
-
-        const pattern = new RegExp(`^[a-z0-9]{${idRules.length}}$`);
-        if (urlSessionId && urlSessionId.length === idRules.length && pattern.test(urlSessionId)) {
-            setSessionId(urlSessionId);
-            setLoading(true);
-            setError('');
-            // Arriving by QR or a shared link is the common way in, and it used
-            // to be the one path that ignored the remembered name.
-            joinSession(urlSessionId, readStoredName() || null)
-                .then((data) => {
-                    syncUrl(data.connection_id);
-                    setSessionData(data);
-                })
-                .catch((err) => setError(err.message))
-                .finally(() => setLoading(false));
-        }
-    }, [idRules.length, setSessionData]);
+        if (!linkedId) return;
+        // Arriving by QR or a shared link is the common way in, and it used
+        // to be the one path that ignored the remembered name.
+        joinSession(linkedId, readStoredName() || null)
+            .then((data) => {
+                syncUrl(data.connection_id);
+                setSessionData(data);
+            })
+            .catch((err) => setError(err.message))
+            .finally(() => setAnsweredId(linkedId));
+    }, [linkedId, setSessionData]);
 
     const connect = async (request) => {
-        setLoading(true);
+        setIsConnecting(true);
         setError('');
         try {
             const data = await request();
@@ -156,7 +156,7 @@ export function SessionEntry() {
         } catch (err) {
             setError(err.message);
         } finally {
-            setLoading(false);
+            setIsConnecting(false);
         }
     };
 

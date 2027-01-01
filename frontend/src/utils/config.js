@@ -4,10 +4,25 @@
  * The frontend is built once and deployed anywhere, so the backend URL is
  * resolved at runtime from a sibling `config.json`. The build-time
  * `VITE_API_URL` env var is used as a fallback so `vite dev` and tests work.
+ * With neither, a built app takes the origin it was served from, since the
+ * bundled nginx serves both.
  */
 
 let backendUrl = null;
 let pending = null;
+
+/** A base URL as requests need it, with no trailing slash, or '' for none. */
+export function cleanUrl(value) {
+    return typeof value === 'string' ? value.trim().replace(/\/+$/, '') : '';
+}
+
+/**
+ * What a `config.json` settles on: the URL it names, or `origin` when it gives
+ * an empty one, which is a choice too. Null when it makes none.
+ */
+export function configuredUrl(config, origin) {
+    return typeof config?.url === 'string' ? cleanUrl(config.url) || origin : null;
+}
 
 /**
  * Resolve the backend URL once; every later call gets the same promise.
@@ -32,23 +47,24 @@ async function resolveBackendUrl() {
         import.meta.env.VITE_API_URL ? `${import.meta.env.VITE_API_URL}/config.json` : null,
     ].filter(Boolean);
 
-    for (const url of candidates) {
+    for (const source of candidates) {
         try {
-            const response = await fetch(url);
+            const response = await fetch(source);
             if (!response.ok) continue;
-            const config = await response.json();
-            if (config && typeof config.url === 'string' && config.url.trim()) {
-                backendUrl = config.url.trim();
+            const url = configuredUrl(await response.json(), window.location.origin);
+            if (url) {
+                backendUrl = url;
                 console.log('Backend URL loaded from config.json:', backendUrl);
                 return backendUrl;
             }
         } catch (err) {
-            console.warn(`Failed to fetch config from ${url}:`, err.message);
+            console.warn(`Failed to fetch config from ${source}:`, err.message);
         }
     }
 
-    backendUrl = import.meta.env.VITE_API_URL || 'http://localhost:8123';
-    console.log('Backend URL fallback to env:', backendUrl);
+    backendUrl = cleanUrl(import.meta.env.VITE_API_URL)
+        || (import.meta.env.DEV ? 'http://localhost:8123' : window.location.origin);
+    console.log('Backend URL fallback:', backendUrl);
     return backendUrl;
 }
 

@@ -1,0 +1,14 @@
+# The image installs and builds its own. Copied in, a local node_modules lands on
+# top of the one npm ci has just made, with another platform's binaries.
+**/node_modules
+frontend/dist
+backend/.venv
+**/__pycache__
+
+# Not needed to build, and not to end up in a layer.
+**/.env
+.git
+backend/data
+backend/uploads
+docker/backend
+docker/frontend

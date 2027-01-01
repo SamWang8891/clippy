@@ -16,3 +16,14 @@ export function idFromLink(text) {
         return null;
     }
 }
+
+/**
+ * The ID in the page's own address, if the path looks like one. `/r/<id>/<code>`
+ * raw links and anything else with a slash are excluded by the character class.
+ *
+ * @returns {string | null}
+ */
+export function urlSessionId() {
+    const id = window.location.pathname.replace(/^\//, '').trim().toLowerCase();
+    return /^[a-z0-9]+$/.test(id) ? id : null;
+}

@@ -30,7 +30,6 @@ echo "==> Copying build artifacts"
 cp -r frontend/dist/. docker/frontend/
 cp backend/app.py docker/backend/
 cp backend/requirements.txt docker/backend/
-mkdir -p docker/backend/uploads
 
 echo "==> Starting with docker compose"
 docker compose up --build -d

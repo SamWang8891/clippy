@@ -1,20 +1,16 @@
-import React, {useEffect} from 'react';
+import React, {useEffect, useState} from 'react';
 import {MotionConfig} from 'motion/react';
 import {SessionProvider, useSession} from './context/SessionContext';
 import {ToastProvider} from './context/ToastContext';
 import {ConfirmProvider} from './context/ConfirmContext';
 import {SessionEntry} from './components/SessionEntry';
 import {ClipboardInterface} from './components/ClipboardInterface';
-
-// The id in the URL, if the path looks like one. `/r/<id>/<code>` raw links and
-// anything else with a slash are excluded by the character class.
-function urlSessionId() {
-    const id = window.location.pathname.replace(/^\//, '').trim().toLowerCase();
-    return /^[a-z0-9]+$/.test(id) ? id : null;
-}
+import {getSession} from './utils/api';
+import {urlSessionId} from './utils/idFromLink';
 
 function AppContent() {
-    const {sessionData} = useSession();
+    const {sessionData, forgetSession} = useSession();
+    const [resumableId, setResumableId] = useState(null);
 
     // Back and forward move between connections now that the path decides what
     // is open. Everything in the app writes history with replaceState, so this
@@ -34,12 +30,27 @@ function AppContent() {
     // `/`. Following a friend's link to a session that has since expired left
     // the entry page with an error and no way back to the session still held.
     const resumeId = !inSession && sessionData ? sessionData.connection_id : null;
+    const resumeToken = sessionData?.user_id;
+
+    // Several sessions are remembered and rooms end unheard of, so one is
+    // offered only once the server has not said it is gone. A 403 is a room
+    // that has let this member go: resuming joins it again.
+    useEffect(() => {
+        if (!resumeId) return undefined;
+        let cancelled = false;
+        getSession(resumeId, resumeToken).then(() => false, (err) => err.status === 404).then((gone) => {
+            if (cancelled) return;
+            if (gone) forgetSession(resumeId);
+            else setResumableId(resumeId);
+        });
+        return () => { cancelled = true; };
+    }, [resumeId, resumeToken, forgetSession]);
 
     // No full-screen loading state: the page draws at once and only what needs
     // the network waits for it, each in its own place (see configReady).
     return (
         <div className="app-layout">
-            {resumeId && (
+            {resumeId && resumeId === resumableId && (
                 <button
                     type="button"
                     className="app-resume"
@@ -79,9 +90,32 @@ function AppContent() {
     );
 }
 
+// Browsers hand out encryption, the clipboard and randomUUID only over HTTPS or
+// on localhost. Without them a room could be entered and nothing in it read or
+// saved, with no word as to why.
+function InsecureNotice() {
+    return (
+        <div className="app-layout">
+            <main className="app-main">
+                <div className="entry">
+                    <header className="entry-head">
+                        <h1 className="entry-word">Clippy</h1>
+                    </header>
+                    <div className="entry-error" role="alert">
+                        <span className="entry-error-label">HTTPS needed —</span> Clippy encrypts in the browser, which
+                        only allows that on a secure page. Open this site over https://, or at http://localhost on the
+                        computer it runs on.
+                    </div>
+                </div>
+            </main>
+        </div>
+    );
+}
+
 // reducedMotion="user": Motion's icon and press animations stand down for
 // anyone who asked their OS for less motion, as the CSS ones already do.
 function App() {
+    if (!window.isSecureContext) return <InsecureNotice/>;
     return (
         <MotionConfig reducedMotion="user">
             <SessionProvider>

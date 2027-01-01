@@ -2,23 +2,24 @@
 set -euo pipefail
 
 # Check if docker + compose are available
-for cmd in docker "docker compose"; do
-    if ! command -v ${cmd%% *} &> /dev/null; then
-        echo "$cmd not found. Please install Docker."
+for cmd in "docker --version" "docker compose version"; do
+    if ! $cmd &> /dev/null; then
+        echo "'$cmd' failed. Please install Docker with the Compose plugin."
         exit 1
     fi
 done
 
 # Handle existing installation
-if [ "$(docker ps -aq -f name=clippy)" ]; then
+# The last two are from before the single image, or from local-deploy.sh. Left
+# running they would keep the port.
+existing=$(docker ps -a --format '{{.Names}}' | grep -xE 'clippy|clippy-nginx|clippy-python' || true)
+if [ -n "$existing" ]; then
     echo ""
     read -r -p "Existing Clippy found. Reinstall? (yes/no): " confirm
     if [ "$confirm" != "yes" ]; then
         echo "Exiting..."
         exit 1
     fi
-    echo "Stopping existing containers..."
-    docker compose -f docker-compose.prod.yaml down 2>/dev/null || true
 fi
 
 # Get base URL
@@ -26,7 +27,17 @@ echo ""
 echo "Enter the base URL for your Clippy installation."
 echo "Include protocol and port if non-standard (e.g. http://localhost:8080, https://clippy.example.com)"
 echo ""
-read -r -p "Base URL: " baseurl
+while true; do
+    read -r -p "Base URL: " baseurl
+    while [[ "$baseurl" == */ ]]; do baseurl=${baseurl%/}; done
+    [[ "$baseurl" =~ ^https?://[^/[:space:]]+ ]] && break
+    echo "The base URL has to start with http:// or https://."
+done
+if [[ "$baseurl" == http://* && ! "$baseurl" =~ ^http://(localhost|127\.0\.0\.1)(:|/|$) ]]; then
+    echo ""
+    echo "Warning: browsers only allow encryption over https:// or on localhost, so"
+    echo "Clippy will not work at ${baseurl} until HTTPS is set up in front of it."
+fi
 
 # Get expose port
 echo ""
@@ -68,6 +79,16 @@ chmod 600 .env
 # Start — pull explicitly so a reinstall picks up a newer :latest rather than
 # silently reusing whatever image is already cached locally.
 docker compose -f docker-compose.prod.yaml pull
+if [ -n "$existing" ]; then
+    # Only now, so that what was running keeps running until its replacement is
+    # here. Stopped before it is removed: the app saves its sessions on the way
+    # out, and rm -f would kill it first. Volumes, and so the data, stay.
+    echo "Stopping existing containers..."
+    # shellcheck disable=SC2086 — one name per word.
+    docker stop $existing
+    # shellcheck disable=SC2086
+    docker rm $existing
+fi
 docker compose -f docker-compose.prod.yaml up -d
 
 echo ""
