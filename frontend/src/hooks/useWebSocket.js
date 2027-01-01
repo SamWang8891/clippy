@@ -3,13 +3,23 @@ import {configReady, getWebSocketUrl} from '../utils/config';
 
 const RECONNECT_BASE_MS = 1000;
 const RECONNECT_MAX_MS = 30000;
-// Closes that happen before the socket ever opens look like either a server
-// rejection (e.g. 403 from a stale session) or the network being down. After
-// this many in a row we assume the stored session is dead and bail out so the
-// caller can reset state instead of looping forever.
+// Closes that happen before the socket ever opens look the same whether the
+// server turned us away (e.g. 403 from a stale session), a proxy refused the
+// upgrade or the network is down. After this many in a row, ask over HTTP.
 const UNOPENED_CLOSE_LIMIT = 5;
+// What the server closes with when the session or this member is gone.
+const POLICY_VIOLATION = 1008;
 
-export function useWebSocket(sessionId, userId, onMessage, onAuthRejected, onResync) {
+/**
+ * The session's live feed, kept open for as long as the page is.
+ *
+ * `onSync` is called whenever the page's copy of the session may be behind:
+ * each time the socket opens, since whatever was published before that is gone
+ * for good, and when the socket cannot be had. It re-reads the session over
+ * HTTP, which is also what finds out that the session is no longer ours — the
+ * socket alone cannot tell, so it never gives up by itself.
+ */
+export function useWebSocket(sessionId, userId, onMessage, onSync) {
     const [isConnected, setIsConnected] = useState(false);
     // Nothing is known until the first attempt opens or fails; until then the
     // page should not claim to be offline.
@@ -19,20 +29,15 @@ export function useWebSocket(sessionId, userId, onMessage, onAuthRejected, onRes
     const pingIntervalRef = useRef(null);
     // Latest handlers in refs so changing them does not tear down the socket.
     const onMessageRef = useRef(onMessage);
-    const onAuthRejectedRef = useRef(onAuthRejected);
-    const onResyncRef = useRef(onResync);
+    const onSyncRef = useRef(onSync);
 
     useEffect(() => {
         onMessageRef.current = onMessage;
     }, [onMessage]);
 
     useEffect(() => {
-        onAuthRejectedRef.current = onAuthRejected;
-    }, [onAuthRejected]);
-
-    useEffect(() => {
-        onResyncRef.current = onResync;
-    }, [onResync]);
+        onSyncRef.current = onSync;
+    }, [onSync]);
 
     useEffect(() => {
         if (!sessionId || !userId) return;
@@ -52,6 +57,7 @@ export function useWebSocket(sessionId, userId, onMessage, onAuthRejected, onRes
         };
 
         const connect = () => {
+            reconnectTimeoutRef.current = null;
             if (cancelled) return;
 
             openedThisAttempt = false;
@@ -64,15 +70,12 @@ export function useWebSocket(sessionId, userId, onMessage, onAuthRejected, onRes
             wsRef.current = new WebSocket(fullWsUrl, [userId]);
 
             wsRef.current.onopen = () => {
-                const reconnected = attempt > 0;
                 attempt = 0;
                 openedThisAttempt = true;
                 unopenedCloses = 0;
                 setIsConnected(true);
                 setHasSettled(true);
-                // Events published while the socket was down are gone for good,
-                // so a reconnect has to re-read state rather than assume none.
-                if (reconnected) onResyncRef.current?.();
+                onSyncRef.current?.();
 
                 pingIntervalRef.current = setInterval(() => {
                     if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -94,20 +97,17 @@ export function useWebSocket(sessionId, userId, onMessage, onAuthRejected, onRes
                 }
             };
 
-            wsRef.current.onclose = () => {
+            wsRef.current.onclose = (event) => {
                 setIsConnected(false);
                 setHasSettled(true);
                 if (pingIntervalRef.current) {
                     clearInterval(pingIntervalRef.current);
                     pingIntervalRef.current = null;
                 }
-                if (!openedThisAttempt) {
-                    unopenedCloses += 1;
-                    if (unopenedCloses >= UNOPENED_CLOSE_LIMIT) {
-                        cancelled = true;
-                        onAuthRejectedRef.current?.();
-                        return;
-                    }
+                if (!openedThisAttempt) unopenedCloses += 1;
+                if (event.code === POLICY_VIOLATION || unopenedCloses >= UNOPENED_CLOSE_LIMIT) {
+                    unopenedCloses = 0;
+                    onSyncRef.current?.();
                 }
                 scheduleReconnect();
             };
@@ -117,11 +117,21 @@ export function useWebSocket(sessionId, userId, onMessage, onAuthRejected, onRes
             };
         };
 
+        // The network is back: no sense in waiting out the rest of a backoff.
+        const handleOnline = () => {
+            if (!reconnectTimeoutRef.current) return;
+            clearTimeout(reconnectTimeoutRef.current);
+            attempt = 0;
+            connect();
+        };
+        window.addEventListener('online', handleOnline);
+
         // The page draws before config.json answers; only the socket waits.
         configReady().then(connect);
 
         return () => {
             cancelled = true;
+            window.removeEventListener('online', handleOnline);
             if (pingIntervalRef.current) {
                 clearInterval(pingIntervalRef.current);
                 pingIntervalRef.current = null;

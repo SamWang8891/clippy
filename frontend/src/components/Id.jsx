@@ -91,8 +91,6 @@ export function Id({sessionData, isPublic = false, allowEdit = false, canChange 
     useEffect(() => {
         if (!showQrPopup) return;
         let cancelled = false;
-        setQrDataUrl('');
-        setQrError(false);
         const colors = readQrColors();
         QRCode.toDataURL(currentUrl, {width: 240, margin: 1, color: colors})
             .then((url) => {
@@ -115,7 +113,11 @@ export function Id({sessionData, isPublic = false, allowEdit = false, canChange 
         }
     };
 
-    const handleToggleQr = () => setShowQrPopup((prev) => !prev);
+    const handleToggleQr = () => {
+        setQrDataUrl('');
+        setQrError(false);
+        setShowQrPopup((prev) => !prev);
+    };
 
     useEffect(() => {
         if (!showQrPopup) return undefined;

@@ -117,11 +117,15 @@ const FOLD = {
 // Unhurried for a fold, and gentle off the mark: the opening frame also
 // mounts the whole composer, and a fast start spent itself in that one frame.
 const FOLD_TIMING = {duration: 0.26, ease: [0.3, 0, 0.2, 1]};
+// A session that could not be read is asked for again, ever less often.
+const LOAD_RETRY_BASE_MS = 1000;
+const LOAD_RETRY_MAX_MS = 15000;
+// Events that arrive while the session is being read may be newer than what was
+// read; it is read again, but a busy room cannot keep that up for ever.
+const MAX_REREADS = 3;
 // Longer than a fold, in case the composer was gone before a save landed and
 // no fold is left to say it has finished.
 const HOLD_FALLBACK_MS = 400;
-
-
 
 export function ClipboardInterface() {
     const {sessionData, clearSession} = useSession();
@@ -150,6 +154,7 @@ export function ClipboardInterface() {
     // report it, and the outside-press handler below reads it.
     const composeDirtyRef = useRef(false);
     const askingRef = useRef(false);
+    const leavingRef = useRef(false);
     // A saved item waits for the composer to fold away before it joins the
     // list, so the card closing and the block arriving do not shove each
     // other about. Only the block that save made waits — the server echoes
@@ -176,6 +181,12 @@ export function ClipboardInterface() {
     // Drag handlers run after renders they did not cause; they read the order
     // from here instead of from a stale closure.
     const blocksRef = useRef(blocks);
+    const usersRef = useRef(users);
+    const notificationTimerRef = useRef(null);
+    // The latest load of the session, which earlier ones make way for, and the
+    // number of events heard.
+    const loadRef = useRef(0);
+    const eventsRef = useRef(0);
     const dragAnchorRef = useRef(null);
     // Our moves still on the wire, and the newest order the server has told of.
     // Each broadcast carries the whole order as of its own move, so showing one
@@ -193,6 +204,9 @@ export function ClipboardInterface() {
     useEffect(() => {
         blocksRef.current = blocks;
     }, [blocks]);
+    useEffect(() => {
+        usersRef.current = users;
+    }, [users]);
 
     const currentUser = users.find((u) => u.id === myPublicId);
     // Off until the session has loaded, so a read-only room never flashes its
@@ -203,28 +217,6 @@ export function ClipboardInterface() {
         allowEditRef.current = Boolean(session?.allow_edit);
     });
 
-    useEffect(() => {
-        if (!sessionData?.connection_id) return;
-
-        let cancelled = false;
-        (async () => {
-            try {
-                await setSessionKeyFromConnectionId(sessionData.connection_id);
-            } catch (err) {
-                console.error('Failed to install session key:', err);
-                clearSessionKey();
-            }
-            if (cancelled) return;
-            await loadSession();
-        })();
-
-        return () => {
-            cancelled = true;
-            clearSessionKey();
-        };
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [sessionData]);
-
     useEffect(() => easeListHeight(listFrameRef.current, listRef.current, listEasesRef), []);
     useEffect(() => {
         if (!session) return undefined;
@@ -233,18 +225,6 @@ export function ClipboardInterface() {
         }, 300);
         return () => clearTimeout(timer);
     }, [session]);
-
-    const loadSession = async () => {
-        try {
-            const data = await getSession(sessionData.connection_id, sessionData.user_id);
-            setSession(data);
-            setUsers(data.users);
-            setBlocks(data.blocks);
-            newestOrderRef.current = {version: data.order_version, order: null};
-        } catch (err) {
-            console.error('Failed to load session:', err);
-        }
-    };
 
     // A dead connection is not a decision the user can help with, so there is
     // nothing to ask: drop it and land on the dashboard.
@@ -266,32 +246,81 @@ export function ClipboardInterface() {
     // Acting on a failed request means deciding whether the session still
     // exists. Only the server can say; a request that never landed says nothing,
     // and treating it as a verdict throws away a live session and its blocks.
+    // Returns whether it was a verdict. On the way out a 403 is only the server
+    // having let us go, and rejoining would undo the leaving.
     const leaveOnServerVerdict = useCallback((err) => {
         if (err?.status === 404) goHome();
-        else if (err?.status === 403) rejoinFromUrl();
+        else if (err?.status === 403) (leavingRef.current ? goHome : rejoinFromUrl)();
+        else return false;
+        return true;
     }, [goHome, rejoinFromUrl]);
 
-    useEffect(() => {
-        const validateSession = async () => {
-            if (!sessionData?.connection_id) return;
+    // Reads the session and shows it, trying until it can: a request lost on
+    // the way in used to leave the spinner up for good. Called on opening,
+    // whenever the socket opens or cannot be had, and to undo a refused move.
+    const loadSession = useCallback(async () => {
+        loadRef.current += 1;
+        const load = loadRef.current;
+        let failures = 0;
+        let rereads = 0;
+        while (load === loadRef.current) {
+            const heard = eventsRef.current;
+            let data = null;
             try {
-                await getSession(sessionData.connection_id, sessionData.user_id);
+                data = await getSession(sessionData.connection_id, sessionData.user_id);
             } catch (err) {
-                leaveOnServerVerdict(err);
+                if (load !== loadRef.current || leaveOnServerVerdict(err)) return;
+                console.error('Failed to load session:', err);
             }
+            if (load !== loadRef.current) return;
+            if (!data) {
+                const wait = Math.min(LOAD_RETRY_MAX_MS, LOAD_RETRY_BASE_MS * 2 ** failures);
+                failures += 1;
+                await new Promise((resolve) => { setTimeout(resolve, wait); });
+                continue;
+            }
+            if (eventsRef.current !== heard && rereads < MAX_REREADS) {
+                rereads += 1;
+                continue;
+            }
+            setSession(data);
+            setUsers(data.users);
+            setBlocks(data.blocks);
+            newestOrderRef.current = {version: data.order_version, order: null};
+            return;
+        }
+    }, [sessionData, leaveOnServerVerdict]);
+
+    useEffect(() => {
+        if (!sessionData?.connection_id) return undefined;
+        setSessionKeyFromConnectionId(sessionData.connection_id).catch((err) => {
+            console.error('Failed to install session key:', err);
+        });
+        loadSession();
+        return () => {
+            loadRef.current += 1;
+            clearSessionKey();
         };
-
-        validateSession();
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, []);
+    }, [sessionData]);
 
-    // closeComposer, for the socket handler below, which is declared first.
-    const endComposing = () => {
+    const showNotification = useCallback((text) => {
+        clearTimeout(notificationTimerRef.current);
+        setNotification(text);
+        notificationTimerRef.current = setTimeout(() => setNotification(null), 3000);
+    }, []);
+    useEffect(() => () => clearTimeout(notificationTimerRef.current), []);
+
+    const closeComposer = useCallback(() => {
         composeDirtyRef.current = false;
         setIsCreating(false);
-    };
+    }, []);
 
     const handleWebSocketMessage = useCallback((message) => {
+        eventsRef.current += 1;
+        // Before the first load there is no session to change; the load is read
+        // again for having heard this meanwhile.
+        const patchSession = (patch) => setSession((prev) => prev && {...prev, ...patch});
         switch (message.type) {
             case 'user_joined':
                 // Guard against a duplicate if the initial load lands after the
@@ -302,15 +331,12 @@ export function ClipboardInterface() {
                 showNotification(`${message.user.name} joined`);
                 break;
 
-            case 'user_left':
-                setUsers((prev) => {
-                    const leftUser = prev.find((u) => u.id === message.user_id);
-                    if (leftUser) {
-                        showNotification(`${leftUser.name} left`);
-                    }
-                    return prev.filter((u) => u.id !== message.user_id);
-                });
+            case 'user_left': {
+                const leftUser = usersRef.current.find((u) => u.id === message.user_id);
+                if (leftUser) showNotification(`${leftUser.name} left`);
+                setUsers((prev) => prev.filter((u) => u.id !== message.user_id));
                 break;
+            }
 
             case 'user_renamed':
                 setUsers((prev) => prev.map((u) => u.id === message.user_id ? {...u, name: message.name} : u));
@@ -321,7 +347,8 @@ export function ClipboardInterface() {
                     heldRef.current = {...heldRef.current, blocks: [...heldRef.current.blocks, message.block]};
                     break;
                 }
-                setBlocks((prev) => [...prev, message.block]);
+                // As for users: the load may have brought it already.
+                setBlocks((prev) => prev.some((b) => b.id === message.block.id) ? prev : [...prev, message.block]);
                 break;
 
             case 'block_deleted':
@@ -359,54 +386,40 @@ export function ClipboardInterface() {
             case 'host_transferred':
                 // Losing the seat in a room kept to its host ends composing,
                 // as losing editing does below.
-                if (message.new_host_id !== myPublicId && !allowEditRef.current) endComposing();
+                if (message.new_host_id !== myPublicId && !allowEditRef.current) closeComposer();
                 setUsers((prev) => prev.map((u) => ({...u, is_host: u.id === message.new_host_id})));
-                setSession((prev) => ({...prev, host_id: message.new_host_id}));
+                patchSession({host_id: message.new_host_id});
                 if (message.new_host_id === myPublicId) {
                     showNotification('You are now the host');
                 }
                 break;
 
             case 'join_permission_changed':
-                setSession((prev) => ({...prev, allow_join: message.allow_join}));
+                patchSession({allow_join: message.allow_join});
                 break;
 
             case 'curl_permission_changed':
-                setSession((prev) => ({...prev, allow_curl_upload: message.allow_curl_upload}));
+                patchSession({allow_curl_upload: message.allow_curl_upload});
                 break;
 
             case 'public_changed':
-                setSession((prev) => ({...prev, is_public: message.is_public}));
+                patchSession({is_public: message.is_public});
                 break;
 
             case 'edit_permission_changed':
                 // Composing ends with the right to: left merely hidden, the
                 // composer came back — empty, focused and scrolled to — the
                 // moment editing was handed out again.
-                if (!message.allow_edit && !isHostRef.current) endComposing();
-                setSession((prev) => ({...prev, allow_edit: message.allow_edit}));
+                if (!message.allow_edit && !isHostRef.current) closeComposer();
+                patchSession({allow_edit: message.allow_edit});
                 break;
 
             case 'session_destroyed':
+            case 'left':  // pressed in another tab on this room
                 goHome();
                 break;
         }
-    }, [myPublicId, goHome]);
-
-    // The socket gave up reconnecting. That looks identical whether the server
-    // turned us away or the handshake never got out of the building — a proxy
-    // conn-limit, captive wifi, a sleeping laptop — so ask over HTTP before
-    // acting. Without this, roughly fifteen seconds offline silently deleted
-    // the stored session, and anyone able to exhaust the per-IP WebSocket
-    // slots could log a neighbour out on demand.
-    const handleSocketGaveUp = useCallback(async () => {
-        try {
-            await getSession(sessionData.connection_id, sessionData.user_id);
-            window.location.reload();  // still ours — start the socket over
-        } catch (err) {
-            leaveOnServerVerdict(err);  // no status: stay put, badge reads Offline
-        }
-    }, [sessionData, leaveOnServerVerdict]);
+    }, [myPublicId, goHome, showNotification, closeComposer]);
 
     // Passed by identity into a ref inside the hook, so re-creating it each
     // render only refreshes that ref — it never re-opens the socket.
@@ -414,24 +427,12 @@ export function ClipboardInterface() {
         sessionData?.connection_id,
         sessionData?.user_id,
         handleWebSocketMessage,
-        handleSocketGaveUp,
         loadSession,
     );
-
-    const showNotification = (text) => {
-        setNotification(text);
-        setTimeout(() => setNotification(null), 3000);
-    };
 
     const openComposer = () => {
         setComposeSession((n) => n + 1);
         setIsCreating(true);
-    };
-
-
-    const closeComposer = () => {
-        composeDirtyRef.current = false;
-        setIsCreating(false);
     };
 
     const reportComposeDirty = useCallback((dirty) => {
@@ -510,7 +511,7 @@ export function ClipboardInterface() {
             document.removeEventListener('mousedown', onMouseDown, true);
             document.removeEventListener('click', onClick, true);
         };
-    }, [isCreating, canEdit, confirm]);
+    }, [isCreating, canEdit, confirm, closeComposer]);
 
     // N opens a new item from anywhere the key is not already text: not in a
     // field or the language picker, not mid-composition, not under a dialog.
@@ -847,6 +848,7 @@ export function ClipboardInterface() {
         });
         if (!choice) return;
 
+        leavingRef.current = true;
         try {
             if (choice === 'extra') await destroySession(sessionData.connection_id, sessionData.user_id);
             // Said out loud, or a host's seat would wait out a dropped
@@ -854,6 +856,7 @@ export function ClipboardInterface() {
             else await leaveSession(sessionData.connection_id, sessionData.user_id);
         } catch (err) {
             if (choice === 'extra') {
+                leavingRef.current = false;
                 toast.error('Failed to destroy connection: ' + err.message);
                 return;
             }
