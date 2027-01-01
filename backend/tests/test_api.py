@@ -1058,6 +1058,538 @@ def test_block_order_survives_a_restart():
     assert list(restored.blocks) == ["y", "x"] and "z" in restored.trash
 
 
+def _text_block(client, member, content="t"):
+    r = client.post("/api/v2/block/create", json={
+        "connection_id": member["connection_id"], "user_id": member["user_id"], "content": content})
+    assert r.status_code == 200, r.text
+    return r.json()["data"]["block_id"]
+
+
+def _file_block(client, member, body=b"f", name="f.bin"):
+    r = client.post("/api/v2/block/upload",
+                    data={"connection_id": member["connection_id"], "user_id": member["user_id"]},
+                    files={"file": (name, body)})
+    assert r.status_code == 200, r.text
+    return r.json()["data"]["block_id"]
+
+
+def _raw_text(client, member, block_id, content="p"):
+    return client.post("/api/v2/raw/text", json={
+        "connection_id": member["connection_id"], "user_id": member["user_id"],
+        "block_id": block_id, "content": content})
+
+
+def _restart(app_module):
+    """What a stop and a start do to the in-memory state."""
+    import asyncio
+
+    asyncio.run(app_module.save_sessions())
+    asyncio.run(app_module.save_raw_links())
+    app_module.sessions.clear()
+    app_module.raw_links.clear()
+    app_module.load_sessions_sync()
+    app_module.load_raw_links_sync()
+
+
+def test_a_block_can_grow_while_the_session_is_at_its_block_cap(client):
+    """An edit adds no block, but growing one was refused as if it did."""
+    host = _create_session(client)
+    block_id = [_text_block(client, host) for _ in range(3)][0]
+    r = client.patch("/api/v2/block/update", json={
+        "connection_id": host["connection_id"], "user_id": host["user_id"],
+        "block_id": block_id, "content": "longer than it was"})
+    assert r.status_code == 200, r.text
+
+
+def test_timestamps_carry_the_servers_offset(client):
+    """Without one a browser reads them as its own local time, so a UTC
+    container labelled a UTC+8 reader's new block eight hours early."""
+    from datetime import datetime
+
+    host = _create_session(client)
+    _allow_edit(client, host)
+    assert client.post("/api/v2/session/toggle_curl", json={
+        "connection_id": host["connection_id"], "user_id": host["user_id"], "allow_curl_upload": True,
+    }).status_code == 200
+    text_id = _text_block(client, host)
+    _file_block(client, host)
+    assert client.post(f"/u/{host['connection_id']}", content=b"hi").status_code == 200
+
+    session = client.get(f"/api/v2/session/{host['connection_id']}", headers=_auth(host)).json()["data"]
+    stamps = [b["created_at"] for b in session["blocks"]]
+    stamps.append(_raw_text(client, host, text_id).json()["data"]["expires_at"])
+    assert len(stamps) == 4
+    assert all(datetime.fromisoformat(s).tzinfo is not None for s in stamps), stamps
+
+
+def test_raw_links_saved_without_an_offset_still_expire(client):
+    from datetime import datetime, timedelta
+
+    import app as app_module
+
+    host = _create_session(client)
+    code = _raw_text(client, host, _text_block(client, host)).json()["data"]["code"]
+    link = app_module.raw_links[host["connection_id"]][code]
+    url = f"/r/{host['connection_id']}/{code}"
+    link.expires_at = (datetime.now() + timedelta(seconds=60)).isoformat()
+    assert client.get(url).status_code == 200
+    link.expires_at = (datetime.now() - timedelta(seconds=1)).isoformat()
+    assert client.get(url).status_code == 410
+
+
+def _post_chunks(app, path, chunks, headers=()):
+    """POST a body piece by piece, as a server hands it to the app; the test
+    client reads the whole of it first. Returns the status and the number of
+    pieces the app took. ``chunks`` None never ends."""
+    import asyncio
+    import itertools
+
+    taken, sent = 0, []
+    left = itertools.count() if chunks is None else iter(range(chunks - 1, -1, -1))
+
+    async def receive():
+        nonlocal taken
+        more = next(left) != 0 or chunks is None
+        taken += 1
+        return {"type": "http.request", "body": b"x" * 65536, "more_body": more}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http", "method": "POST", "path": path, "raw_path": path.encode(), "query_string": b"",
+        "root_path": "", "scheme": "http", "http_version": "1.1", "client": ("127.0.0.1", 1),
+        "server": ("test", 80), "headers": [(b"host", b"test"), *headers],
+    }
+    asyncio.run(app(scope, receive, send))
+    return sent[0]["status"], taken
+
+
+JSON = (b"content-type", b"application/json")
+MULTIPART = (b"content-type", b"multipart/form-data; boundary=b")
+
+
+def test_request_bodies_are_bounded_before_anyone_is_asked_who_they_are(client, monkeypatch):
+    """FastAPI reads the whole body before a handler can refuse it, so a
+    stranger could fill memory with JSON, or the temp disk with a file."""
+    import app as app_module
+
+    monkeypatch.setattr(app_module, "MAX_FILE_SIZE", 1024)
+    monkeypatch.setattr(app_module, "DRAIN_BYTES", 1024 * 1024)
+    for path in ("/api/v2/block/upload", "/api/v2/block/replace", "/api/v2/raw/file"):
+        r = client.post(path, data={"connection_id": "nobody", "user_id": "x", "block_id": "x"},
+                        files={"file": ("big.bin", b"x" * (3 * 1024 * 1024))})
+        assert r.status_code == 413, path
+    # No declared length, and no end: it is hung up on all the same.
+    for path, kind in (("/api/v2/session/create", JSON), ("/u/nobody", MULTIPART)):
+        status, taken = _post_chunks(app_module.app, path, None, [kind])
+        assert status in (404, 413) and taken < 64, path
+
+
+def test_a_refused_body_is_read_to_its_end(client):
+    """Hanging up on a body still arriving lost the refusal with it: nginx
+    found its connection reset and told the user 502 instead."""
+    import app as app_module
+
+    for length in ((), ((b"content-length", str(64 * 65536).encode()),)):
+        assert _post_chunks(app_module.app, "/api/v2/session/create", 64, [JSON, *length]) == (413, 64)
+
+
+def test_uploads_reserve_their_own_size_not_the_whole_allowance(client, monkeypatch):
+    """Each upload held back the most it could have been, so two small ones at
+    once were refused as over quota in a session with room for both."""
+    import asyncio
+    import io
+
+    from starlette.datastructures import UploadFile
+
+    import app as app_module
+
+    monkeypatch.setattr(app_module, "MAX_SESSION_BYTES", 1000)
+    host = _create_session(client)
+    cid, uid = host["connection_id"], host["user_id"]
+
+    class SlowFile(UploadFile):
+        async def read(self, size=-1):
+            await asyncio.sleep(0.01)
+            return await super().read(size)
+
+    async def upload_together():
+        return await asyncio.gather(*(
+            app_module.upload_file_block(cid, uid, SlowFile(io.BytesIO(b"x" * 10), size=10, filename="a.bin"), None)
+            for _ in range(3)))
+
+    assert [r.status_code for r in asyncio.run(upload_together())] == [200, 200, 200]
+    session = app_module.sessions[cid]
+    assert (session.total_bytes, session.reserved_bytes) == (30, 0)
+    # The quota itself still holds.
+    session.delete_block(next(iter(session.blocks)))
+    r = client.post("/api/v2/block/upload", data={"connection_id": cid, "user_id": uid},
+                    files={"file": ("big.bin", b"x" * 971)})
+    assert r.status_code == 413
+    assert len(list(session.session_dir.iterdir())) == 3
+
+
+def test_replacing_one_file_twice_at_once_keeps_disk_and_accounts_straight(client):
+    """Both uploads shared one temp file and one stale idea of the old size:
+    one request failed with a 500, or a file was left behind uncounted."""
+    import asyncio
+    import io
+
+    from starlette.datastructures import UploadFile
+
+    import app as app_module
+
+    class SlowFile(UploadFile):
+        async def read(self, size=-1):
+            await asyncio.sleep(0.01)
+            return await super().read(size)
+
+    for names in (("a.bin", "b.bin"), ("a.bin", "b.txt")):
+        host = _create_session(client)
+        cid, uid = host["connection_id"], host["user_id"]
+        block_id = _file_block(client, host, b"x" * 10)
+
+        async def replace_together(names=names, cid=cid, uid=uid, block_id=block_id):
+            return await asyncio.gather(*(
+                app_module.replace_file_block(
+                    cid, uid, block_id, SlowFile(io.BytesIO(b"y" * size), size=size, filename=name))
+                for name, size in zip(names, (100, 200), strict=True)))
+
+        assert [r.status_code for r in asyncio.run(replace_together())] == [200, 200]
+        session = app_module.sessions[cid]
+        block = session.blocks[block_id]
+        on_disk = {p.name: p.stat().st_size for p in session.session_dir.iterdir()}
+        assert on_disk == {block.filename: block.size}, names
+        assert session.total_bytes == session.block_bytes[block_id] == block.size, names
+
+
+def test_raw_links_still_count_after_a_restart(client):
+    """They were left out of the total on load but taken off it on expiry, so
+    a restarted session could store that much past its quota."""
+    import app as app_module
+
+    host = _create_session(client)
+    cid = host["connection_id"]
+    block_id = _text_block(client, host, "abc")
+    assert _raw_text(client, host, block_id, "x" * 100).status_code == 200
+    assert app_module.sessions[cid].total_bytes == 103
+
+    _restart(app_module)
+    session = app_module.sessions[cid]
+    assert session.total_bytes == 103
+    app_module.purge_raw_links_for_block(cid, block_id)
+    assert session.total_bytes == 3
+
+
+def test_members_who_do_not_come_back_after_a_restart_are_let_go(client, monkeypatch):
+    """Eviction was only ever set off by a socket closing. Nobody restored from
+    disk has one, so an absent host held the seat until the room idled out."""
+    from fastapi.testclient import TestClient
+
+    import app as app_module
+
+    host = _create_session(client)
+    cid = host["connection_id"]
+    guest = _join(client, cid)
+    _allow_edit(client, host)
+    _restart(app_module)
+
+    monkeypatch.setattr(app_module, "RESTART_GRACE_SECONDS", 0.3, raising=False)
+    import asyncio
+    asyncio.run(app_module.save_sessions())
+    app_module.sessions.clear()
+    with TestClient(app_module.app) as restarted:
+        session = app_module.sessions[cid]
+        assert set(session.pending_disconnects) == {host["public_id"], guest["public_id"]}
+        with restarted.websocket_connect(f"/ws/{cid}", subprotocols=[guest["user_id"]]) as ws:
+            assert ws.receive_json() == {"type": "user_left", "user_id": host["public_id"]}
+            assert ws.receive_json() == {"type": "host_transferred", "new_host_id": guest["public_id"]}
+        assert list(session.users) == [guest["public_id"]]
+
+
+def test_a_session_that_expired_while_the_server_was_down_stays_expired(client):
+    """Letting its absent members go counted as activity, and came just ahead
+    of the first cleanup: the room had another whole timeout to live."""
+    import asyncio
+    from datetime import timedelta
+
+    from fastapi.testclient import TestClient
+
+    import app as app_module
+
+    old, fresh = _create_session(client), _create_session(client)
+    block_id = _text_block(client, old)
+    assert _raw_text(client, old, block_id).status_code == 200
+    app_module.sessions[old["connection_id"]].last_activity -= app_module.SESSION_TIMEOUT + timedelta(seconds=1)
+    asyncio.run(app_module.save_sessions())
+    asyncio.run(app_module.save_raw_links())
+    app_module.sessions.clear()
+    app_module.raw_links.clear()
+    with TestClient(app_module.app):
+        assert set(app_module.sessions) == {fresh["connection_id"]}
+        assert app_module.raw_links == {}
+        assert not (app_module.UPLOAD_DIR / old["connection_id"]).exists()
+
+
+class _WaitingSocket:
+    """A socket whose sends really suspend, as one to a slow reader does."""
+
+    def __init__(self):
+        self.sent = []
+
+    async def send_json(self, message):
+        import asyncio
+
+        await asyncio.sleep(0.01)
+        self.sent.append(message)
+
+    async def close(self, *args, **kwargs):
+        pass
+
+
+def test_a_dropped_hosts_seat_moves_even_when_a_send_has_to_wait(client, monkeypatch):
+    """The eviction task cancelled itself on the way: it died at the first send
+    that suspended, after the host was gone and before the seat had moved."""
+    import asyncio
+
+    import app as app_module
+
+    monkeypatch.setattr(app_module, "DISCONNECT_GRACE_SECONDS", 0)
+    host = _create_session(client)
+    cid = host["connection_id"]
+    guest = _join(client, cid)
+    _allow_edit(client, host)
+    session = app_module.sessions[cid]
+    socket = _WaitingSocket()
+
+    async def drop():
+        session.websockets[guest["public_id"]] = {socket}
+        task = asyncio.create_task(app_module._remove_user_after_grace(cid, host["public_id"], True))
+        session.pending_disconnects[host["public_id"]] = task
+        await asyncio.wait([task])
+        return task.cancelled()
+
+    assert asyncio.run(drop()) is False
+    assert session.users[guest["public_id"]].is_host is True
+    assert [m["type"] for m in socket.sent] == ["user_left", "host_transferred"]
+
+
+def test_the_seat_goes_to_a_member_who_is_there(client):
+    """It went to whoever came first, here or not — and a member who never
+    opened a socket is never evicted, so the seat stayed with them."""
+    import app as app_module
+
+    host = _create_session(client)
+    cid = host["connection_id"]
+    _join(client, cid, name="Ghost")
+    guest = _join(client, cid, name="Here")
+    with client.websocket_connect(f"/ws/{cid}", subprotocols=[guest["user_id"]]) as ws:
+        assert client.post("/api/v2/session/leave", json={
+            "connection_id": cid, "user_id": host["user_id"]}).status_code == 200
+        assert ws.receive_json()["type"] == "user_left"
+        assert ws.receive_json() == {"type": "host_transferred", "new_host_id": guest["public_id"]}
+    assert app_module.sessions[cid].users[guest["public_id"]].is_host is True
+
+
+def test_leaving_closes_the_members_other_sockets(client):
+    """Two tabs share one member. Leaving in one left the other saying Live
+    while it heard nothing and could write nothing."""
+    import pytest
+    from starlette.websockets import WebSocketDisconnect
+
+    host = _create_session(client)
+    cid = host["connection_id"]
+    guest = _join(client, cid)
+    with client.websocket_connect(f"/ws/{cid}", subprotocols=[guest["user_id"]]) as ws:
+        assert client.post("/api/v2/session/leave", json={
+            "connection_id": cid, "user_id": guest["user_id"]}).status_code == 200
+        ws.send_json({"type": "ping"})
+        # Told why first: turned away without a word, the other tab took it for
+        # a dropped connection and joined the room again.
+        assert ws.receive_json() == {"type": "left"}
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+        assert closed.value.code == 1008
+
+
+def test_tearing_a_session_down_spares_one_that_reuses_its_id(client):
+    """The ID was free before the files were gone, so a room made under it
+    while a slow member was still being told lost its directory."""
+    import asyncio
+
+    import app as app_module
+
+    host = _create_session(client)
+    cid = host["connection_id"]
+    app_module.sessions[cid].websockets["x"] = {_WaitingSocket()}
+
+    async def destroy_and_recreate():
+        teardown = asyncio.create_task(app_module._teardown_session(cid, "host_action"))
+        await asyncio.sleep(0)
+        assert cid not in app_module.sessions
+        app_module.sessions[cid] = fresh = app_module.Session(cid, "tok", "uid", "New")
+        await teardown
+        return fresh
+
+    assert asyncio.run(destroy_and_recreate()).session_dir.is_dir()
+
+
+def test_writes_racing_a_destroy_are_refused(client, monkeypatch):
+    """A destroyed session still knew its members, so a write already under way
+    reported success — and a raw link came to exist for a room that did not."""
+    import aiofiles
+
+    import app as app_module
+
+    real_open = aiofiles.open
+
+    def destroying(cid):
+        class Destroying:
+            def __init__(self, *args, **kwargs):
+                self.file = real_open(*args, **kwargs)
+
+            async def __aenter__(self):
+                return await self.file.__aenter__()
+
+            async def __aexit__(self, *exc):
+                await self.file.__aexit__(*exc)
+                await app_module._teardown_session(cid, "host_action")
+
+        return Destroying
+
+    writes = {
+        "create": lambda h, b: client.post("/api/v2/block/create", json={
+            "connection_id": h["connection_id"], "user_id": h["user_id"], "content": "c"}),
+        "upload": lambda h, b: client.post("/api/v2/block/upload", data={
+            "connection_id": h["connection_id"], "user_id": h["user_id"]}, files={"file": ("a.bin", b"x")}),
+        "raw_text": lambda h, b: _raw_text(client, h, b),
+        "raw_file": lambda h, b: client.post("/api/v2/raw/file", data={
+            "connection_id": h["connection_id"], "user_id": h["user_id"], "block_id": b},
+            files={"file": ("c.bin", b"z")}),
+        "curl": lambda h, b: client.post(f"/u/{h['connection_id']}", content=b"late"),
+    }
+    for name, write in writes.items():
+        monkeypatch.setattr(aiofiles, "open", real_open)
+        host = _create_session(client)
+        block_id = _text_block(client, host)
+        app_module.sessions[host["connection_id"]].allow_edit = True
+        app_module.sessions[host["connection_id"]].allow_curl_upload = True
+        monkeypatch.setattr(aiofiles, "open", destroying(host["connection_id"]))
+        assert write(host, block_id).status_code == 404, name
+        assert host["connection_id"] not in app_module.raw_links, name
+
+
+def test_a_raw_link_racing_an_edit_does_not_serve_the_old_content(client, monkeypatch):
+    """Editing revokes a block's links, but one still being written was not
+    registered yet, so it went on to serve what the edit had replaced."""
+    import aiofiles
+
+    import app as app_module
+
+    host = _create_session(client)
+    cid = host["connection_id"]
+    block_id = _text_block(client, host, "old")
+    real_open = aiofiles.open
+
+    block = app_module.sessions[cid].blocks[block_id]
+    assert block.revision == 0
+
+    # The edit, as its handler makes it, without re-entering the test client.
+    def open_then_touch(path, *args, **kwargs):
+        if str(app_module.RAW_DIR) in str(path):
+            block.revision += 1
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(aiofiles, "open", open_then_touch)
+    assert _raw_text(client, host, block_id, "old").status_code == 409
+    assert app_module.raw_links.get(cid, {}) == {}
+    assert list((app_module.RAW_DIR / cid).iterdir()) == []
+
+
+def test_edits_and_replacements_count_up_a_blocks_revision(client):
+    host = _create_session(client)
+    ids = {"connection_id": host["connection_id"], "user_id": host["user_id"]}
+    text_id, file_id = _text_block(client, host), _file_block(client, host)
+    edited = client.patch("/api/v2/block/update", json={**ids, "block_id": text_id, "content": "u"})
+    replaced = client.post("/api/v2/block/replace", data={**ids, "block_id": file_id},
+                           files={"file": ("f.bin", b"g")})
+    assert edited.json()["data"]["block"]["revision"] == 1
+    assert replaced.json()["data"]["block"]["revision"] == 1
+
+
+def test_dropping_the_last_raw_link_spares_one_being_written(client, monkeypatch):
+    """Losing its last registered link took the session's whole raw directory,
+    with the file of a link still on its way: a 200, then a dead link."""
+    import aiofiles
+
+    import app as app_module
+
+    host = _create_session(client)
+    cid = host["connection_id"]
+    first, second = _text_block(client, host), _text_block(client, host)
+    assert _raw_text(client, host, first).status_code == 200
+    real_open = aiofiles.open
+
+    class RevokesOnClose:
+        def __init__(self, *args, **kwargs):
+            self.file = real_open(*args, **kwargs)
+
+        async def __aenter__(self):
+            return await self.file.__aenter__()
+
+        async def __aexit__(self, *exc):
+            await self.file.__aexit__(*exc)
+            app_module.purge_raw_links_for_block(cid, first)
+
+    monkeypatch.setattr(aiofiles, "open", RevokesOnClose)
+    r = _raw_text(client, host, second, "still here")
+    assert r.status_code == 200
+    assert client.get(f"/r/{cid}/{r.json()['data']['code']}").text == "still here"
+
+
+def test_a_frame_that_is_not_an_object_is_ignored(client):
+    host = _create_session(client)
+    for path, protocols in ((f"/ws/{host['connection_id']}", [host["user_id"]]), ("/ws/lobby", None)):
+        with client.websocket_connect(path, subprotocols=protocols) as ws:
+            if protocols is None:
+                ws.receive_json()  # the lobby's opening list
+            for frame in ("[]", "1", "null", '"ping"'):
+                ws.send_text(frame)
+            ws.send_json({"type": "ping"})
+            assert ws.receive_json() == {"type": "pong"}
+
+
+def test_one_failed_cleanup_does_not_end_the_cleaning(client, monkeypatch):
+    """An error ended the loop for good, and nothing expired again until the
+    next restart."""
+    import asyncio
+
+    import app as app_module
+
+    monkeypatch.setattr(app_module, "CLEANUP_INTERVAL_SECONDS", 0.01, raising=False)
+    host = _create_session(client)
+    session = app_module.sessions[host["connection_id"]]
+    calls = []
+
+    def purge_trash():
+        calls.append(1)
+        raise PermissionError("busy")
+
+    monkeypatch.setattr(session, "purge_trash", purge_trash)
+
+    async def run_a_while():
+        task = asyncio.create_task(app_module.cleanup_expired_sessions())
+        await asyncio.sleep(0.2)
+        alive = not task.done()
+        task.cancel()
+        await asyncio.wait([task])
+        return alive
+
+    assert asyncio.run(run_a_while()) is True
+    assert len(calls) > 1
+
+
 def json_roundtrip(data):
     import json
 
