@@ -14,13 +14,15 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY backend/app.py ./
 
 COPY docker/nginx/default.conf /etc/nginx/http.d/default.conf
+COPY docker/nginx/real_ip.conf /etc/nginx/real_ip.conf
+COPY docker/entrypoint.sh /entrypoint.sh
 RUN sed -i 's/clippy-python/127.0.0.1/g' /etc/nginx/http.d/default.conf
 COPY --from=frontend-build /build/dist /web
 
 # Run unprivileged. nginx needs to own its runtime dirs and bind :80, which on
 # Alpine's nginx works via the existing `nginx` user plus cap_net_bind_service.
 RUN mkdir -p /app/data /var/lib/nginx/tmp /var/lib/nginx/logs /run/nginx \
-    && chown -R nginx:nginx /app /var/lib/nginx /run/nginx /var/log/nginx \
+    && chown -R nginx:nginx /app /var/lib/nginx /run/nginx /var/log/nginx /etc/nginx/real_ip.conf \
     && sed -i 's/^user .*/user nginx;/' /etc/nginx/nginx.conf \
     && apk add --no-cache libcap \
     && setcap 'cap_net_bind_service=+ep' /usr/sbin/nginx \
@@ -28,8 +30,4 @@ RUN mkdir -p /app/data /var/lib/nginx/tmp /var/lib/nginx/logs /run/nginx \
 USER nginx
 
 EXPOSE 80
-# `exec` so python becomes PID 1 and receives SIGTERM from `docker stop`.
-# Without it, `sh` holds PID 1, never forwards the signal, and the container is
-# SIGKILLed after the 10s grace period — skipping the lifespan shutdown flush
-# and losing whatever session state had not yet been persisted.
-CMD ["sh", "-c", "nginx; exec python app.py"]
+CMD ["sh", "/entrypoint.sh"]

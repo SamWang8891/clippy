@@ -27,6 +27,10 @@ export default defineConfig(({mode}) => {
                     target: apiUrl,
                     changeOrigin: true,
                 },
+                '/u/': {
+                    target: apiUrl,
+                    changeOrigin: true,
+                },
                 '/ws': {
                     target: wsUrl,
                     ws: true,

@@ -16,7 +16,8 @@ echo "==> Building frontend"
 (cd frontend && npm install && npm run build)
 
 echo "==> Preparing docker/ directories"
-find docker/backend -mindepth 1 ! -name '.gitkeep' -delete
+# Not data/: the rooms in there carry over, and on Linux it may not even be ours to read.
+find docker/backend -mindepth 1 -maxdepth 1 ! -name '.gitkeep' ! -name 'data' -exec rm -rf {} +
 find docker/frontend -mindepth 1 ! -name '.gitkeep' -delete
 
 cp backend/.env.example docker/backend/.env
@@ -30,7 +31,6 @@ echo "==> Copying build artifacts"
 cp -r frontend/dist/. docker/frontend/
 cp backend/app.py docker/backend/
 cp backend/requirements.txt docker/backend/
-mkdir -p docker/backend/uploads
 
 echo "==> Starting with docker compose"
 docker compose up --build -d

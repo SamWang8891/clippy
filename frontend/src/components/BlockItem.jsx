@@ -156,8 +156,9 @@ export function BlockItem({
     onDragEnd,
     onMoveBy,
 }) {
-    const [decryptedContent, setDecryptedContent] = useState('');
-    const [isDecrypting, setIsDecrypting] = useState(false);
+    // What was decrypted and from which ciphertext: until they match, the
+    // block is still being decrypted.
+    const [decrypted, setDecrypted] = useState({from: null, text: '', failed: false});
     const [isEditing, setIsEditing] = useState(false);
     const [editValue, setEditValue] = useState('');
     const [editLanguage, setEditLanguage] = useState('auto');
@@ -166,7 +167,7 @@ export function BlockItem({
     const [isReplacing, setIsReplacing] = useState(false);
     const [isGeneratingRaw, setIsGeneratingRaw] = useState(false);
     const [previewUrl, setPreviewUrl] = useState('');
-    const [isPreviewVisible, setIsPreviewVisible] = useState(false);
+    const [isPreviewVisible, setIsPreviewVisible] = useState(typeof window.IntersectionObserver === 'undefined');
     const articleRef = useRef(null);
     const fileInputRef = useRef(null);
     const handleRef = useRef(null);
@@ -190,23 +191,29 @@ export function BlockItem({
     }, [ref]);
     const toast = useToast();
 
+    // The ciphertext, not the block: every re-read of the session replaces all
+    // the block objects, and each text blinked through "Decrypting…" for it.
+    const ciphertext = block.type === 'text' ? block.content : null;
+    const isDecrypting = Boolean(ciphertext) && decrypted.from !== ciphertext;
+    // Copying, sharing or editing the message in the content's place would
+    // pass it off as the content, and a save would write it over the original.
+    const isUnreadable = Boolean(ciphertext) && !isDecrypting && decrypted.failed;
+    const decryptedContent = ciphertext ? decrypted.text : '';
+
     useEffect(() => {
-        if (block.type !== 'text' || !block.content) return undefined;
+        if (!ciphertext) return undefined;
         let cancelled = false;
-        setIsDecrypting(true);
-        decrypt(block.content)
-            .then((plaintext) => {
-                if (!cancelled) setDecryptedContent(plaintext);
-            })
+        decrypt(ciphertext)
+            .then((text) => ({from: ciphertext, text, failed: false}))
             .catch((err) => {
                 console.error('Decrypt failed:', err);
-                if (!cancelled) setDecryptedContent('Failed to decrypt content');
+                return {from: ciphertext, text: 'Failed to decrypt content', failed: true};
             })
-            .finally(() => {
-                if (!cancelled) setIsDecrypting(false);
+            .then((result) => {
+                if (!cancelled) setDecrypted(result);
             });
         return () => { cancelled = true; };
-    }, [block]);
+    }, [ciphertext]);
 
     const imageMime = useMemo(() => imageMimeFor(block), [block]);
 
@@ -216,24 +223,20 @@ export function BlockItem({
     // every other tab down on join.
     useEffect(() => {
         if (!imageMime || isPreviewVisible) return undefined;
-        const element = articleRef.current;
-        if (!element || typeof window.IntersectionObserver === 'undefined') {
-            setIsPreviewVisible(true);
-            return undefined;
-        }
         const observer = new window.IntersectionObserver((entries) => {
             if (entries.some((entry) => entry.isIntersecting)) {
                 setIsPreviewVisible(true);
                 observer.disconnect();
             }
         }, {rootMargin: PREVIEW_ROOT_MARGIN});
-        observer.observe(element);
+        observer.observe(articleRef.current);
         return () => observer.disconnect();
     }, [imageMime, isPreviewVisible]);
 
     // Keyed on the block's identity and contents, not the object: every
     // reconnect calls loadSession, which replaces all the block objects, and
-    // that re-downloaded and re-decrypted every image on screen.
+    // that re-downloaded and re-decrypted every image on screen. The revision
+    // is what tells a replacement of the same name and size from the original.
     useEffect(() => {
         if (!imageMime || !isPreviewVisible || block.size > IMAGE_PREVIEW_MAX_BYTES) return undefined;
         let cancelled = false;
@@ -241,8 +244,7 @@ export function BlockItem({
 
         (async () => {
             try {
-                const ciphertext = await fetchBlockCiphertext(sessionId, block.id, userId);
-                const bytes = await decryptToBytes(ciphertext);
+                const bytes = await decryptToBytes(await fetchBlockCiphertext(sessionId, block.id, userId));
                 if (cancelled) return;
                 objectUrl = URL.createObjectURL(new Blob([bytes], {type: imageMime}));
                 setPreviewUrl(objectUrl);
@@ -256,7 +258,7 @@ export function BlockItem({
             setPreviewUrl('');
             if (objectUrl) URL.revokeObjectURL(objectUrl);
         };
-    }, [block.id, block.filename, block.size, imageMime, isPreviewVisible, sessionId, userId]);
+    }, [block.id, block.filename, block.size, block.revision, imageMime, isPreviewVisible, sessionId, userId]);
 
     const parsed = useMemo(() => parseBlockContent(decryptedContent), [decryptedContent]);
 
@@ -274,9 +276,13 @@ export function BlockItem({
 
     const lines = parsed.body ? parsed.body.split('\n') : [];
 
-    const handleCopy = () => {
-        navigator.clipboard.writeText(parsed.body);
-        toast.success('Copied');
+    const handleCopy = async () => {
+        try {
+            await navigator.clipboard.writeText(parsed.body);
+            toast.success('Copied');
+        } catch (err) {
+            toast.error('Failed to copy: ' + err.message);
+        }
     };
 
     const handleDownload = async () => {
@@ -320,7 +326,7 @@ export function BlockItem({
     };
 
     const handleSaveEdit = async () => {
-        if (!editValue.trim() || !onUpdateText) return;
+        if (!editValue.trim() || !onUpdateText || isSaving) return;
         const payload = editMode === 'code'
             ? encodeCodeBlock(editValue, editLanguage)
             : editValue;
@@ -371,13 +377,16 @@ export function BlockItem({
             toast.success('Raw link copied');
         } catch (err) {
             console.error('Raw link error:', err);
-            toast.error('Failed to create raw link');
+            toast.error('Failed to create raw link: ' + err.message);
         } finally {
             setIsGeneratingRaw(false);
         }
     };
 
     const handleEditKeyDown = (e) => {
+        // An IME's own Esc or Enter backs out of or accepts a composition; as
+        // ours, the Esc threw the whole edit away.
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
         if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
             e.preventDefault();
             handleSaveEdit();
@@ -557,7 +566,7 @@ export function BlockItem({
 
             {!isEditing && (
                 <div className="block-actions">
-                    {block.type === 'text' && !isDecrypting && (
+                    {block.type === 'text' && !isDecrypting && !isUnreadable && (
                         <>
                             <IconButton
                                 icon={Copy}

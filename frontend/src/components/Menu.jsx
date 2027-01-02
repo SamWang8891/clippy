@@ -126,9 +126,13 @@ export function Menu({session, users, currentUser, onClose}) {
         file: `curl.exe -F "f=@file.txt" ${curlBaseUrl}`,
     };
 
-    const handleCopyCurl = (cmd) => {
-        navigator.clipboard.writeText(cmd);
-        toast.success('Copied');
+    const handleCopyCurl = async (cmd) => {
+        try {
+            await navigator.clipboard.writeText(cmd);
+            toast.success('Copied');
+        } catch (err) {
+            toast.error('Failed to copy: ' + err.message);
+        }
     };
 
     return (

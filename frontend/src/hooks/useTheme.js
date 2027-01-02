@@ -17,38 +17,21 @@ function systemPrefersDark() {
     return window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
 
-function resolve(theme) {
-    if (theme === 'light' || theme === 'dark') return theme;
-    return systemPrefersDark() ? 'dark' : 'light';
-}
-
-function apply(resolved) {
-    if (typeof document !== 'undefined') {
-        document.documentElement.dataset.theme = resolved;
-    }
-}
-
 export function useTheme() {
-    const [theme, setThemeState] = useState(() => readStored());
-    const [resolved, setResolved] = useState(() => resolve(readStored()));
+    const [theme, setThemeState] = useState(readStored);
+    const [systemDark, setSystemDark] = useState(systemPrefersDark);
+    const resolved = theme === 'system' ? (systemDark ? 'dark' : 'light') : theme;
 
     useEffect(() => {
-        const next = resolve(theme);
-        setResolved(next);
-        apply(next);
-    }, [theme]);
+        document.documentElement.dataset.theme = resolved;
+    }, [resolved]);
 
     useEffect(() => {
-        if (theme !== 'system') return undefined;
         const media = window.matchMedia('(prefers-color-scheme: dark)');
-        const handler = () => {
-            const next = systemPrefersDark() ? 'dark' : 'light';
-            setResolved(next);
-            apply(next);
-        };
+        const handler = () => setSystemDark(media.matches);
         media.addEventListener('change', handler);
         return () => media.removeEventListener('change', handler);
-    }, [theme]);
+    }, []);
 
     const setTheme = useCallback((next) => {
         setThemeState(next);

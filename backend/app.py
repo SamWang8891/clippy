@@ -23,10 +23,22 @@ import aiofiles
 import uvicorn
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from dotenv import load_dotenv
-from fastapi import APIRouter, FastAPI, File, Form, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import (
+    APIRouter,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
+from python_multipart.exceptions import FormParserError
+from python_multipart.multipart import MultipartParser, parse_options_header
 
 # Load environment variables
 load_dotenv()
@@ -62,6 +74,11 @@ CONNECTION_ID_GENERATED_ALPHABET = "".join(
 # Grace period before a disconnected user is removed from the session, allowing
 # brief network blips and page refreshes to reconnect without churn.
 DISCONNECT_GRACE_SECONDS = int(os.getenv("DISCONNECT_GRACE_SECONDS", "10"))
+# The same after a restart, when everyone is disconnected at once. Longer: a
+# page that has been retrying for a while waits up to 30s between attempts.
+RESTART_GRACE_SECONDS = 60
+# How often expired sessions, raw links and trashed blocks are cleared out.
+CLEANUP_INTERVAL_SECONDS = 60
 # Per-session caps to prevent a single user from filling memory or disk.
 MAX_BLOCKS_PER_SESSION = int(os.getenv("MAX_BLOCKS_PER_SESSION", "200"))
 MAX_TEXT_BLOCK_LENGTH = int(os.getenv("MAX_TEXT_BLOCK_LENGTH", "1048576"))  # 1 MiB ciphertext
@@ -106,6 +123,15 @@ KDF_PREFIX = b"clippy-session-v1:"
 ENCRYPTION_IV_LENGTH = 12
 
 
+def timestamp(moment: datetime | None = None) -> str:
+    """``moment``, or now, as ISO 8601 with the server's offset.
+
+    A bare local timestamp is read by the browser as *its own* local time, so a
+    UTC container showed a UTC+8 reader everything eight hours early.
+    """
+    return (moment or datetime.now()).astimezone().isoformat()
+
+
 def server_encrypt(connection_id: str, plaintext: bytes) -> str:
     """Encrypt using the same AES-256-GCM scheme as the frontend, returning base64."""
     key = hashlib.sha256(KDF_PREFIX + connection_id.encode()).digest()
@@ -123,6 +149,11 @@ async def lifespan(_app: FastAPI):
     """
     load_sessions_sync()
     load_raw_links_sync()
+
+    # Before anyone is let go below, which counts as activity: a room that
+    # expired while the server was down would have a whole timeout to live again.
+    for sid in [sid for sid, session in sessions.items() if session.is_expired()]:
+        await _teardown_session(sid, "timeout")
 
     if UPLOAD_DIR.exists():
         valid_session_ids = set(sessions.keys())
@@ -146,6 +177,13 @@ async def lifespan(_app: FastAPI):
         "Startup: restored %d session(s), %d raw-link group(s)",
         len(sessions), len(raw_links),
     )
+
+    # Eviction is otherwise set off by a socket closing, and nobody restored
+    # has one: without this an absent host keeps the seat until the room idles out.
+    for session in sessions.values():
+        for user in session.users.values():
+            session.pending_disconnects[user.id] = asyncio.create_task(_remove_user_after_grace(
+                session.connection_id, user.id, user.is_host, RESTART_GRACE_SECONDS))
 
     cleanup_task = asyncio.create_task(cleanup_expired_sessions())
     persistence_task = asyncio.create_task(persistence_loop())
@@ -173,7 +211,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="Clippy API",
     description="Secure collaborative clipboard with real-time file and text sharing",
-    version="2.2.1",
+    version="2.2.2",
     openapi_url="/api/v2/openapi.json" if ENABLE_DOCS else None,
     docs_url="/api/v2/docs" if ENABLE_DOCS else None,
     redoc_url=None,
@@ -193,6 +231,153 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Routes that take a file, from a member who may edit.
+UPLOAD_PATHS = frozenset({"/api/v2/block/upload", "/api/v2/block/replace", "/api/v2/raw/file"})
+# Room for the multipart boundaries and form fields around a file.
+MULTIPART_OVERHEAD = 1024 * 1024
+# How much more of a refused body is read, and dropped, before hanging up on it.
+# Hung up on sooner, nginx finds its connection reset and answers 502, and the
+# reason is lost. More than the page can send, which stops at 256 MiB of file.
+DRAIN_BYTES = 512 * 1024 * 1024
+
+
+class BodyRefused(HTTPException):
+    """Raised where a handler, or FastAPI for it, is reading the body. An
+    HTTPException, as FastAPI turns anything else raised there into a 400."""
+
+
+@app.exception_handler(BodyRefused)
+async def body_refused(_request: Request, refusal: BodyRefused) -> JSONResponse:
+    return api_response(HTTPStatus(refusal.status_code), refusal.detail)
+
+
+def body_limit(path: str) -> int:
+    """The most a request to ``path`` may send, leaving aside an uploaded file."""
+    if path.startswith("/u/"):
+        return MAX_CURL_UPLOAD_BYTES + MULTIPART_OVERHEAD
+    # JSON may spend six bytes on one character of text (\u0001).
+    return MAX_TEXT_BLOCK_LENGTH * 6 + 64 * 1024
+
+
+class UploadCheck:
+    """Reads the form fields ahead of an uploaded file, as they arrive, and asks
+    of them what the handler will: may this member write here?
+
+    The handler cannot ask in time. It runs once the whole form is in, so anyone
+    could have a file of the largest size put on the temp disk, for a room that
+    did not even exist, before being told no. It still asks again: this looks
+    only at what came before the file.
+    """
+
+    def __init__(self, boundary: bytes):
+        self.passed = False
+        self._at_file = False
+        self._fields: dict[bytes, bytes] = {}
+        self._parser = MultipartParser(boundary, {
+            "on_part_begin": self._part_begin,
+            "on_header_field": self._header_name,
+            "on_header_value": self._header_value,
+            "on_header_end": self._header_end,
+            "on_headers_finished": self._headers_finished,
+            "on_part_data": self._part_data,
+        })
+
+    def _part_begin(self) -> None:
+        self._name = self._value = self._disposition = b""
+
+    def _header_name(self, data: bytes, start: int, end: int) -> None:
+        self._name += data[start:end]
+
+    def _header_value(self, data: bytes, start: int, end: int) -> None:
+        self._value += data[start:end]
+
+    def _header_end(self) -> None:
+        if self._name.lower() == b"content-disposition":
+            self._disposition = self._value
+        self._name = self._value = b""
+
+    def _headers_finished(self) -> None:
+        _, options = parse_options_header(self._disposition)
+        self._field = options.get(b"name", b"")
+        self._at_file = self._at_file or b"filename" in options
+
+    def _part_data(self, data: bytes, start: int, end: int) -> None:
+        if not self._at_file:
+            self._fields[self._field] = self._fields.get(self._field, b"") + data[start:end]
+
+    def feed(self, chunk: bytes) -> BodyRefused | None:
+        """Take the next piece; returns the refusal once there is one."""
+        try:
+            self._parser.write(chunk)
+        except FormParserError:
+            return BodyRefused(HTTPStatus.BAD_REQUEST, "Malformed form")
+        if not self._at_file:
+            return None
+        connection_id, token = (
+            self._fields.get(name, b"").decode(errors="replace") for name in (b"connection_id", b"user_id"))
+        if not connection_id or not token:
+            return BodyRefused(HTTPStatus.BAD_REQUEST, "connection_id and user_id have to come before the file")
+        session = sessions.get(connection_id.lower())
+        if session is None:
+            return BodyRefused(HTTPStatus.NOT_FOUND, "Session not found")
+        reason = write_refusal(session, token)
+        self.passed = reason is None
+        return None if reason is None else BodyRefused(*reason)
+
+
+class BodyLimitMiddleware:
+    """Refuse a body while it is arriving, for its size or for its sender.
+
+    FastAPI reads the whole of it before a handler runs — JSON into memory, a
+    file onto the temp disk — so the checks in there come too late to protect
+    either, and need no membership to get past. Bytes are counted as they come:
+    a chunked request declares no length. Only an upload that has passed
+    UploadCheck gets the allowance a file needs.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = dict(scope["headers"])
+        limit = most = body_limit(scope["path"])
+        check = None
+        if scope["path"] in UPLOAD_PATHS:
+            kind, options = parse_options_header(headers.get(b"content-type", b""))
+            if kind == b"multipart/form-data" and options.get(b"boundary"):
+                check = UploadCheck(options[b"boundary"])
+                most = MAX_FILE_SIZE + MULTIPART_OVERHEAD
+        declared = headers.get(b"content-length", b"")
+        oversized = declared.isdigit() and int(declared) > most
+        received = 0
+
+        async def checked():
+            nonlocal check, limit, received
+            message = await receive()
+            chunk = message.get("body", b"")
+            received += len(chunk)
+            refusal = check.feed(chunk) if check is not None else None
+            if check is not None and check.passed:
+                check, limit = None, most
+            if refusal is None and (oversized or received > limit):
+                allowed = most if oversized else limit
+                refusal = BodyRefused(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"Body too large (max {allowed} bytes)")
+            if refusal is None:
+                return message
+            while message.get("more_body") and received < limit + DRAIN_BYTES:
+                message = await receive()
+                received += len(message.get("body", b""))
+            raise refusal
+
+        await self.app(scope, checked, send)
+
+
+app.add_middleware(BodyLimitMiddleware)
 
 # Storage layout: keep persistent state separate from per-session uploads so the
 # state file can never collide with a session id and so it's easy to back up.
@@ -235,6 +420,9 @@ class Block(BaseModel):
     size: int = 0
     created_by: str
     created_at: str
+    # Counts edits and replacements. Nothing else tells a file from one of the
+    # same name and size that took its place.
+    revision: int = 0
 
 
 class SessionInfo(BaseModel):
@@ -364,6 +552,11 @@ class RawLink(BaseModel):
     expires_at: str
     size: int = 0
 
+    def is_expired(self) -> bool:
+        # astimezone: links saved before 2.2.2 carry no offset, and mean the
+        # server's own time.
+        return datetime.now().astimezone() > datetime.fromisoformat(self.expires_at).astimezone()
+
 
 class CreateRawTextRequest(BaseModel):
     connection_id: str = Field(min_length=1, max_length=64)
@@ -448,13 +641,17 @@ class Session:
     def committed_bytes(self) -> int:
         return self.total_bytes + self.reserved_bytes
 
-    def quota_check(self, additional_bytes: int = 0) -> str | None:
-        """Return None if quota is OK, else a human-readable error reason."""
-        if len(self.blocks) >= MAX_BLOCKS_PER_SESSION:
-            return f"Block limit reached ({MAX_BLOCKS_PER_SESSION})"
+    def bytes_check(self, additional_bytes: int) -> str | None:
+        """Return None if that much more fits, else a human-readable reason."""
         if self.committed_bytes() + additional_bytes > MAX_SESSION_BYTES:
             return f"Session storage quota exceeded ({MAX_SESSION_BYTES} bytes)"
         return None
+
+    def quota_check(self, additional_bytes: int = 0) -> str | None:
+        """Whether one more block, of that size, fits; as ``bytes_check``."""
+        if len(self.blocks) >= MAX_BLOCKS_PER_SESSION:
+            return f"Block limit reached ({MAX_BLOCKS_PER_SESSION})"
+        return self.bytes_check(additional_bytes)
 
     def update_activity(self):
         """Update the last activity timestamp to prevent session timeout."""
@@ -730,11 +927,8 @@ def public_session_entries() -> list[dict]:
         {
             "connection_id": s.connection_id,
             "name": s.name,
-            # Stamped with the server's offset. A bare local timestamp is read
-            # by the browser as *its own* local time, so a UTC container served
-            # a UTC+8 reader a room created "8 hr ago" the moment it appeared.
-            "created_at": s.created_at.astimezone().isoformat(),
-            "last_activity": s.last_activity.astimezone().isoformat(),
+            "created_at": timestamp(s.created_at),
+            "last_activity": timestamp(s.last_activity),
         }
         for s in sessions.values()
         if s.is_public
@@ -801,9 +995,10 @@ def _discard_raw_link(connection_id: str, code: str) -> int:
     if link is None:
         return 0
     (RAW_DIR / connection_id / link.filename).unlink(missing_ok=True)
+    # The directory stays, empty or not: another link's file may be on its way
+    # into it. It goes with the session.
     if not raw_links.get(connection_id):
         raw_links.pop(connection_id, None)
-        shutil.rmtree(RAW_DIR / connection_id, ignore_errors=True)
     return link.size
 
 
@@ -843,6 +1038,7 @@ async def save_raw_links() -> None:
 
 
 def load_raw_links_sync() -> None:
+    """Load persisted raw links. The sessions they belong to come first."""
     if not RAW_LINKS_FILE.exists():
         return
     try:
@@ -852,10 +1048,16 @@ def load_raw_links_sync() -> None:
         logger.error("Failed to load raw links snapshot: %s", e)
         return
     for cid, links in data.get("links", {}).items():
+        session = sessions.get(cid)
+        if session is None:
+            continue  # its session is gone, and a link must not outlive it
         try:
             raw_links[cid] = {code: RawLink(**rl) for code, rl in links.items()}
         except Exception as e:  # noqa: BLE001
             logger.warning("Skipping malformed raw links for %s: %s", cid, e)
+            continue
+        # Their bytes come off the total when they go, so they have to be on it.
+        session.total_bytes += sum(rl.size for rl in raw_links[cid].values())
 
 
 def api_response(
@@ -931,15 +1133,25 @@ def new_member() -> tuple[str, str]:
     return secrets.token_urlsafe(32), uuid.uuid4().hex[:12]
 
 
-def edit_denied(session: "Session", token: str) -> JSONResponse | None:
-    """The refusal for a caller who may not change this session's content,
-    or None when they may. Every content-writing endpoint asks this first."""
+def write_refusal(session: "Session", token: str) -> tuple[HTTPStatus, str] | None:
+    """Why this caller may not change this session's content, or None when they
+    may. The session may be gone by now, its ID even taken by another, while
+    the object here still knows its members."""
+    if sessions.get(session.connection_id) is not session:
+        return HTTPStatus.NOT_FOUND, "Session not found"
     uid = session.member_id(token)
     if uid is None:
-        return api_response(HTTPStatus.FORBIDDEN, "User not in session")
+        return HTTPStatus.FORBIDDEN, "User not in session"
     if not session.can_edit(uid):
-        return api_response(HTTPStatus.FORBIDDEN, "This connection is read-only")
+        return HTTPStatus.FORBIDDEN, "This connection is read-only"
     return None
+
+
+def edit_denied(session: "Session", token: str) -> JSONResponse | None:
+    """``write_refusal`` as the reply. Every content-writing endpoint asks this
+    first, and again after every wait."""
+    refusal = write_refusal(session, token)
+    return None if refusal is None else api_response(*refusal)
 
 
 def client_address(request: Request) -> str:
@@ -1064,9 +1276,7 @@ def raw_link_quota_check(session: "Session", additional_bytes: int) -> str | Non
     """Raw links consume session storage and are capped in number."""
     if len(raw_links.get(session.connection_id, {})) >= MAX_RAW_LINKS_PER_SESSION:
         return f"Raw link limit reached ({MAX_RAW_LINKS_PER_SESSION})"
-    if session.committed_bytes() + additional_bytes > MAX_SESSION_BYTES:
-        return f"Session storage quota exceeded ({MAX_SESSION_BYTES} bytes)"
-    return None
+    return session.bytes_check(additional_bytes)
 
 
 def generate_raw_code(connection_id: str) -> str | None:
@@ -1098,11 +1308,27 @@ def generate_random_name() -> str:
     return f"{random.choice(_NAME_ADJECTIVES)}{random.choice(_NAME_NOUNS)}"
 
 
+async def close_sockets(sockets: set[WebSocket], code: int = 1000) -> None:
+    for ws in list(sockets):
+        try:
+            await ws.close(code)
+        except Exception:  # noqa: BLE001 — WebSocket may already be closed; nothing actionable.
+            pass
+
+
 async def _teardown_session(connection_id: str, reason: str):
     """Notify users, close sockets, cancel pending tasks, and delete a session."""
     session = sessions.pop(connection_id, None)
     if session is None:
         return
+
+    # Before the first wait below: the ID is free from here on, and a session
+    # made under it while a slow member is still being told would otherwise
+    # lose its own files to this. "Destroy" must mean destroyed, so the raw
+    # links go too; they serve decrypted plaintext.
+    shutil.rmtree(session.session_dir, ignore_errors=True)
+    purge_raw_links_for_session(connection_id)
+    mark_sessions_dirty()
 
     for task in list(session.pending_disconnects.values()):
         if not task.done():
@@ -1112,21 +1338,8 @@ async def _teardown_session(connection_id: str, reason: str):
     await session.broadcast({"type": "session_destroyed", "reason": reason})
 
     for sockets in list(session.websockets.values()):
-        for ws in list(sockets):
-            try:
-                await ws.close()
-            except Exception:  # noqa: BLE001 — WebSocket may already be closed; nothing actionable.
-                pass
+        await close_sockets(sockets)
     session.websockets.clear()
-
-    if session.session_dir.exists():
-        shutil.rmtree(session.session_dir, ignore_errors=True)
-
-    # "Destroy" must mean destroyed: raw links serve decrypted plaintext, so
-    # outliving the session would contradict what the confirmation dialog says.
-    purge_raw_links_for_session(connection_id)
-
-    mark_sessions_dirty()
 
     if session.is_public:
         await broadcast_public_sessions()
@@ -1136,32 +1349,39 @@ async def cleanup_expired_sessions():
     """Periodically reap sessions and stale raw links."""
     while True:
         try:
-            await asyncio.sleep(60)
+            await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)
         except asyncio.CancelledError:
             return
-        expired = [sid for sid, session in sessions.items() if session.is_expired()]
-        for sid in expired:
-            await _teardown_session(sid, "timeout")
-        for session in sessions.values():
-            session.purge_trash()
+        try:
+            await _clean_up()
+        except Exception as e:  # noqa: BLE001 — one bad pass must not be the last.
+            logger.error("Cleanup failed, trying again next time: %s", e)
 
-        now = datetime.now()
-        stale = [
-            (cid, code)
-            for cid, links in raw_links.items()
-            for code, rl in links.items()
-            if now > datetime.fromisoformat(rl.expires_at)
-        ]
-        for cid, code in stale:
-            freed = _discard_raw_link(cid, code)
-            session = sessions.get(cid)
-            if session is not None:
-                session.total_bytes -= freed
-        if stale:
-            mark_raw_links_dirty()
-            mark_sessions_dirty()
 
-        prune_creation_log()
+async def _clean_up() -> None:
+    expired = [sid for sid, session in sessions.items() if session.is_expired()]
+    for sid in expired:
+        await _teardown_session(sid, "timeout")
+
+    stale = [
+        (cid, code)
+        for cid, links in raw_links.items()
+        for code, rl in links.items()
+        if rl.is_expired()
+    ]
+    for cid, code in stale:
+        freed = _discard_raw_link(cid, code)
+        session = sessions.get(cid)
+        if session is not None:
+            session.total_bytes -= freed
+    if stale:
+        mark_raw_links_dirty()
+        mark_sessions_dirty()
+
+    prune_creation_log()
+
+    for session in sessions.values():
+        session.purge_trash()
 
 
 @router.get(
@@ -1760,7 +1980,7 @@ async def create_text_block(request: CreateBlockRequest):
         content=request.content,
         size=content_bytes,
         created_by=uid,
-        created_at=datetime.now().isoformat(),
+        created_at=timestamp(),
     )
 
     text_file = session.session_dir / f"text_block_{block_id}.txt"
@@ -1789,6 +2009,33 @@ async def create_text_block(request: CreateBlockRequest):
         "Block created",
         {"block_id": block_id, "block": block.model_dump()}
     )
+
+
+async def store_upload(session: "Session", file: UploadFile, path: Path, replaces: int = 0) -> JSONResponse | None:
+    """Copy an uploaded file to ``path``, or return why it may not be kept.
+
+    ``replaces`` is the size of a file it takes the place of. The body is in
+    already, so its size is known: that much is held against the quota while it
+    is copied, or uploads running together would each measure themselves against
+    the same total and pass it between them.
+    """
+    size = file.size or 0
+    if size > MAX_FILE_SIZE:
+        return api_response(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"File too large. Max size: {MAX_FILE_SIZE} bytes")
+    if session.bytes_check(size - replaces) is not None:
+        return api_response(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Session storage quota exceeded")
+
+    session.reserved_bytes += size
+    try:
+        async with aiofiles.open(path, "wb") as f:
+            while chunk := await file.read(1024 * 1024):
+                await f.write(chunk)
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    finally:
+        session.reserved_bytes -= size
+    return None
 
 
 @router.post(
@@ -1834,40 +2081,9 @@ async def upload_file_block(
     safe_filename = f"file_{block_id}{safe_suffix}"
     file_path = session.session_dir / safe_filename
 
-    # Reserve the worst case up front. Sizing off total_bytes alone let N
-    # concurrent uploads each measure against the same empty baseline and
-    # collectively blow past the session quota by a factor of N.
-    per_session_remaining = MAX_SESSION_BYTES - session.committed_bytes()
-    effective_cap = max(0, min(MAX_FILE_SIZE, per_session_remaining))
-    session.reserved_bytes += effective_cap
-    chunk_size = 1024 * 1024
-    bytes_written = 0
-    overflow = False
-    try:
-        async with aiofiles.open(file_path, "wb") as f:
-            while True:
-                chunk = await file.read(chunk_size)
-                if not chunk:
-                    break
-                bytes_written += len(chunk)
-                if bytes_written > effective_cap:
-                    overflow = True
-                    break
-                await f.write(chunk)
-    except Exception:
-        file_path.unlink(missing_ok=True)
-        raise
-    finally:
-        session.reserved_bytes -= effective_cap
-
-    if overflow:
-        file_path.unlink(missing_ok=True)
-        message = (
-            f"File too large. Max size: {MAX_FILE_SIZE} bytes"
-            if bytes_written > MAX_FILE_SIZE
-            else "Session storage quota exceeded"
-        )
-        return api_response(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, message)
+    refused = await store_upload(session, file, file_path)
+    if refused is not None:
+        return refused
 
     denied = edit_denied(session, user_id)  # the stream can outlast permission
     if denied is not None:
@@ -1879,12 +2095,12 @@ async def upload_file_block(
         type="file",
         filename=safe_filename,
         original_filename=file.filename,
-        size=bytes_written,
+        size=file.size or 0,
         created_by=uid,
-        created_at=datetime.now().isoformat(),
+        created_at=timestamp(),
     )
 
-    session.add_block(block, byte_size=bytes_written)
+    session.add_block(block, byte_size=block.size)
 
     # Broadcast new block
     await session.broadcast({
@@ -1934,12 +2150,13 @@ async def update_text_block(request: UpdateTextBlockRequest):
     old_bytes = session.block_bytes.get(request.block_id, 0)
     delta = new_bytes - old_bytes
     if delta > 0:
-        quota_error = session.quota_check(delta)
+        quota_error = session.bytes_check(delta)
         if quota_error is not None:
             return api_response(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, quota_error)
 
     block.content = request.content
     block.size = new_bytes
+    block.revision += 1
     session.block_bytes[request.block_id] = new_bytes
     session.total_bytes += delta
 
@@ -2000,49 +2217,17 @@ async def replace_file_block(
     if block.type != "file":
         return api_response(HTTPStatus.BAD_REQUEST, "Block is not a file block")
 
-    old_bytes = session.block_bytes.get(block_id, 0)
-    old_filename = block.filename
-
-    # Remaining quota excludes the old file's contribution, since we're replacing it.
-    per_session_remaining = MAX_SESSION_BYTES - (session.committed_bytes() - old_bytes)
-    effective_cap = max(0, min(MAX_FILE_SIZE, per_session_remaining))
-    session.reserved_bytes += effective_cap
-
     raw_suffix = Path(file.filename or "").suffix
     safe_suffix = "".join(c for c in raw_suffix if c.isalnum() or c in "._-")[:32]
     safe_filename = f"file_{block_id}{safe_suffix}"
     file_path = session.session_dir / safe_filename
 
-    # Write new file to a temp name first so a failure doesn't nuke the existing upload.
-    tmp_path = session.session_dir / f"{safe_filename}.new"
-    chunk_size = 1024 * 1024
-    bytes_written = 0
-    overflow = False
-    try:
-        async with aiofiles.open(tmp_path, "wb") as f:
-            while True:
-                chunk = await file.read(chunk_size)
-                if not chunk:
-                    break
-                bytes_written += len(chunk)
-                if bytes_written > effective_cap:
-                    overflow = True
-                    break
-                await f.write(chunk)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    finally:
-        session.reserved_bytes -= effective_cap
-
-    if overflow:
-        tmp_path.unlink(missing_ok=True)
-        message = (
-            f"File too large. Max size: {MAX_FILE_SIZE} bytes"
-            if bytes_written > MAX_FILE_SIZE
-            else "Session storage quota exceeded"
-        )
-        return api_response(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, message)
+    # Write new file to a temp name first so a failure doesn't nuke the existing
+    # upload — one of its own, or two replacing the same block write into each other.
+    tmp_path = session.session_dir / f"{uuid.uuid4().hex}.new"
+    refused = await store_upload(session, file, tmp_path, replaces=session.block_bytes.get(block_id, 0))
+    if refused is not None:
+        return refused
 
     denied = edit_denied(session, user_id)  # the stream can outlast permission
     if denied is not None:
@@ -2052,16 +2237,20 @@ async def replace_file_block(
         tmp_path.unlink(missing_ok=True)
         return api_response(HTTPStatus.NOT_FOUND, "Block not found")
 
-    if old_filename and old_filename != safe_filename:
-        (session.session_dir / old_filename).unlink(missing_ok=True)
+    # Read only now: another replace may have finished while this one came in.
+    old_bytes = session.block_bytes.get(block_id, 0)
+    if block.filename and block.filename != safe_filename:
+        (session.session_dir / block.filename).unlink(missing_ok=True)
 
     os.replace(tmp_path, file_path)
 
+    new_bytes = file.size or 0
     block.filename = safe_filename
     block.original_filename = file.filename
-    block.size = bytes_written
-    session.block_bytes[block_id] = bytes_written
-    session.total_bytes = session.total_bytes - old_bytes + bytes_written
+    block.size = new_bytes
+    block.revision += 1
+    session.block_bytes[block_id] = new_bytes
+    session.total_bytes += new_bytes - old_bytes
     # Raw links point at a snapshot of the old file; revoke them on replace.
     purge_raw_links_for_block(connection_id, block_id)
     session.update_activity()
@@ -2257,6 +2446,18 @@ async def download_block(connection_id: str, block_id: str, request: Request):
 # --- Raw link endpoints ---
 
 
+def raw_source_lost(session: "Session", block_id: str, revision: int) -> JSONResponse | None:
+    """Why a raw link written from ``revision`` of a block may not stand, or
+    None when it may. Deleting or editing the block while the copy was written
+    has purged its links already; this one would go on serving what is gone."""
+    block = session.blocks.get(block_id)
+    if block is None:
+        return api_response(HTTPStatus.NOT_FOUND, "Block not found")
+    if block.revision != revision:
+        return api_response(HTTPStatus.CONFLICT, "Block changed meanwhile. Try again.")
+    return None
+
+
 @router.post(
     "/raw/text",
     summary="Create Raw Text Link",
@@ -2274,8 +2475,10 @@ async def create_raw_text_link(request: CreateRawTextRequest):
     denied = edit_denied(session, request.user_id)
     if denied is not None:
         return denied
-    if request.block_id not in session.blocks:
+    block = session.blocks.get(request.block_id)
+    if block is None:
         return api_response(HTTPStatus.NOT_FOUND, "Block not found")
+    revision = block.revision
 
     # Raw payloads live on the same disk as everything else, so they have to be
     # counted and capped or a member can fill the host with unlimited links.
@@ -2294,15 +2497,11 @@ async def create_raw_text_link(request: CreateRawTextRequest):
     async with aiofiles.open(raw_dir / filename, "w", encoding="utf-8") as f:
         await f.write(request.content)
 
-    denied = edit_denied(session, request.user_id)  # permission can lapse mid-write
+    # Permission can lapse mid-write, and the block can go or change.
+    denied = edit_denied(session, request.user_id) or raw_source_lost(session, request.block_id, revision)
     if denied is not None:
         (raw_dir / filename).unlink(missing_ok=True)
         return denied
-    # Deleted while the copy was written: its links have been purged already,
-    # and this one would serve the deleted content for its whole TTL.
-    if request.block_id not in session.blocks:
-        (raw_dir / filename).unlink(missing_ok=True)
-        return api_response(HTTPStatus.NOT_FOUND, "Block not found")
 
     now = datetime.now()
     link = RawLink(
@@ -2311,8 +2510,8 @@ async def create_raw_text_link(request: CreateRawTextRequest):
         block_id=request.block_id,
         content_type="text",
         filename=filename,
-        created_at=now.isoformat(),
-        expires_at=(now + timedelta(seconds=RAW_LINK_TTL_SECONDS)).isoformat(),
+        created_at=timestamp(now),
+        expires_at=timestamp(now + timedelta(seconds=RAW_LINK_TTL_SECONDS)),
         size=content_bytes,
     )
     raw_links.setdefault(connection_id, {})[code] = link
@@ -2348,8 +2547,10 @@ async def create_raw_file_link(
     denied = edit_denied(session, user_id)  # writers only, as for text links
     if denied is not None:
         return denied
-    if block_id not in session.blocks:
+    block = session.blocks.get(block_id)
+    if block is None:
         return api_response(HTTPStatus.NOT_FOUND, "Block not found")
+    revision = block.revision
 
     quota_error = raw_link_quota_check(session, 0)
     if quota_error is not None:
@@ -2367,47 +2568,14 @@ async def create_raw_file_link(
     raw_dir.mkdir(exist_ok=True)
     file_path = raw_dir / filename
 
-    # Same reservation dance as block uploads: raw payloads count against the
-    # session quota, so bound them before streaming rather than after.
-    per_session_remaining = MAX_SESSION_BYTES - session.committed_bytes()
-    effective_cap = max(0, min(MAX_FILE_SIZE, per_session_remaining))
-    session.reserved_bytes += effective_cap
-    chunk_size = 1024 * 1024
-    bytes_written = 0
-    overflow = False
-    try:
-        async with aiofiles.open(file_path, "wb") as f:
-            while True:
-                chunk = await file.read(chunk_size)
-                if not chunk:
-                    break
-                bytes_written += len(chunk)
-                if bytes_written > effective_cap:
-                    overflow = True
-                    break
-                await f.write(chunk)
-    except Exception:
-        file_path.unlink(missing_ok=True)
-        raise
-    finally:
-        session.reserved_bytes -= effective_cap
+    refused = await store_upload(session, file, file_path)
+    if refused is not None:
+        return refused
 
-    if overflow:
-        file_path.unlink(missing_ok=True)
-        message = (
-            f"File too large. Max size: {MAX_FILE_SIZE} bytes"
-            if bytes_written > MAX_FILE_SIZE
-            else "Session storage quota exceeded"
-        )
-        return api_response(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, message)
-
-    denied = edit_denied(session, user_id)  # the stream can outlast permission
+    denied = edit_denied(session, user_id) or raw_source_lost(session, block_id, revision)  # as for text
     if denied is not None:
         file_path.unlink(missing_ok=True)
         return denied
-    if block_id not in session.blocks:  # deleted meanwhile; see the text link
-        file_path.unlink(missing_ok=True)
-        return api_response(HTTPStatus.NOT_FOUND, "Block not found")
 
     now = datetime.now()
     link = RawLink(
@@ -2417,12 +2585,12 @@ async def create_raw_file_link(
         content_type="file",
         filename=filename,
         original_filename=original_filename or file.filename or "download",
-        created_at=now.isoformat(),
-        expires_at=(now + timedelta(seconds=RAW_LINK_TTL_SECONDS)).isoformat(),
-        size=bytes_written,
+        created_at=timestamp(now),
+        expires_at=timestamp(now + timedelta(seconds=RAW_LINK_TTL_SECONDS)),
+        size=file.size or 0,
     )
     raw_links.setdefault(connection_id, {})[code] = link
-    session.total_bytes += bytes_written
+    session.total_bytes += link.size
     session.update_activity()
     mark_raw_links_dirty()
 
@@ -2446,7 +2614,7 @@ async def serve_raw_link(connection_id: str, code: str):
     if not link:
         return api_response(HTTPStatus.NOT_FOUND, "Link not found")
 
-    if datetime.now() > datetime.fromisoformat(link.expires_at):
+    if link.is_expired():
         return api_response(HTTPStatus.GONE, "Link expired")
 
     raw_file = RAW_DIR / connection_id / link.filename
@@ -2473,8 +2641,11 @@ def curl_refusal(session: "Session") -> JSONResponse | None:
 
     A curl upload carries no member token, so it cannot be the host writing:
     a room kept to its host refuses it. Asked again once the body is in: a
-    64 MiB upload can outlast the host switching either setting off.
+    64 MiB upload can outlast the host switching either setting off, or the
+    session itself.
     """
+    if sessions.get(session.connection_id) is not session:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "Session not found"})
     if not session.allow_curl_upload:
         return JSONResponse(status_code=403, content={"ok": False, "error": "Curl upload is not enabled"})
     if not session.allow_edit:
@@ -2556,7 +2727,7 @@ async def curl_upload(connection_id: str, request: Request):
                 original_filename=upload.filename or "upload",
                 size=len(encrypted_payload),
                 created_by="__curl__",
-                created_at=datetime.now().isoformat(),
+                created_at=timestamp(),
             )
             session.add_block(block, byte_size=len(encrypted_payload))
 
@@ -2592,7 +2763,7 @@ async def curl_upload(connection_id: str, request: Request):
             content=encrypted_b64,
             size=content_bytes,
             created_by="__curl__",
-            created_at=datetime.now().isoformat(),
+            created_at=timestamp(),
         )
 
         text_file = session.session_dir / f"text_block_{block_id}.txt"
@@ -2610,7 +2781,12 @@ async def curl_upload(connection_id: str, request: Request):
         return JSONResponse(status_code=200, content={"ok": True, "id": block_id})
 
 
-async def _remove_user_after_grace(connection_id: str, user_id: str, dropped_as_host: bool | None = None):
+async def _remove_user_after_grace(
+        connection_id: str,
+        user_id: str,
+        dropped_as_host: bool | None = None,
+        grace: float | None = None,
+):
     """
     Wait for the grace period, then evict the user if they haven't reconnected.
 
@@ -2622,7 +2798,7 @@ async def _remove_user_after_grace(connection_id: str, user_id: str, dropped_as_
     as usual, or the room would be locked on a member who is not there.
     """
     try:
-        await asyncio.sleep(DISCONNECT_GRACE_SECONDS)
+        await asyncio.sleep(DISCONNECT_GRACE_SECONDS if grace is None else grace)
     except asyncio.CancelledError:
         return
 
@@ -2639,20 +2815,27 @@ async def _remove_user_after_grace(connection_id: str, user_id: str, dropped_as_
     held_seat = user.is_host if dropped_as_host is None else dropped_as_host
     if user.is_host and held_seat and not session.allow_edit:
         return
+    # This task is the pending eviction. Left in place, remove_user would cancel
+    # it: the next send that had to wait ended it, with the host gone and the
+    # seat not yet handed on.
+    session.pending_disconnects.pop(user_id, None)
     await _let_member_go(session, user_id)
 
 
 async def _let_member_go(session: "Session", user_id: str) -> None:
-    """Remove a member and tell the room; a host's seat goes to the next one."""
+    """Remove a member and tell the room; a host's seat goes to the next one
+    who is there, or failing that the next one."""
     was_host = session.users[user_id].is_host
     was_public = session.is_public
+    sockets = session.websockets.get(user_id, set())
     session.remove_user(user_id)
 
     await session.broadcast({"type": "user_left", "user_id": user_id})
 
     if was_host:
         if session.users:
-            new_host_id = next(iter(session.users))
+            new_host_id = next((uid for uid in session.users if session.websockets.get(uid)), None) \
+                or next(iter(session.users))
             session.transfer_host(new_host_id)  # also unpublishes — see the method
             await session.broadcast({
                 "type": "host_transferred",
@@ -2666,6 +2849,25 @@ async def _let_member_go(session: "Session", user_id: str) -> None:
         if was_public:
             await session.broadcast({"type": "public_changed", "is_public": False})
             await broadcast_public_sessions()
+
+    # Another tab of theirs would stay open saying Live, hearing nothing. It is
+    # told first that this was leaving: a bare close reads as a dropped
+    # connection, which it would answer by joining again.
+    for ws in list(sockets):
+        try:
+            await ws.send_json({"type": "left"})
+        except Exception:  # noqa: BLE001 — already gone, which is as good.
+            pass
+    await close_sockets(sockets, code=1008)
+
+
+def is_ping(data: str) -> bool:
+    """Whether a client frame is the keepalive — the only one there is."""
+    try:
+        message = json.loads(data)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(message, dict) and message.get("type") == "ping"
 
 
 @app.websocket("/ws/lobby")
@@ -2684,12 +2886,7 @@ async def lobby_websocket(websocket: WebSocket):
             "sessions": public_session_entries(),
         })
         while True:
-            data = await websocket.receive_text()
-            try:
-                message = json.loads(data)
-            except json.JSONDecodeError:
-                continue
-            if message.get("type") == "ping":
+            if is_ping(await websocket.receive_text()):
                 await websocket.send_json({"type": "pong"})
     except WebSocketDisconnect:
         pass
@@ -2735,12 +2932,7 @@ async def websocket_endpoint(websocket: WebSocket, connection_id: str):
 
     try:
         while True:
-            data = await websocket.receive_text()
-            try:
-                message = json.loads(data)
-            except json.JSONDecodeError:
-                continue
-            if message.get("type") == "ping":
+            if is_ping(await websocket.receive_text()):
                 # Deliberately does not touch last_activity: the keepalive fires
                 # every 30s whether anyone is there or not, so refreshing on it
                 # made a forgotten open tab keep a dead session alive forever.

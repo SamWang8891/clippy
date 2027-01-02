@@ -4,7 +4,7 @@
 
 # Clippy
 
-<img src="https://img.shields.io/badge/Version-v2.2.1-green">
+<img src="https://img.shields.io/badge/Version-v2.2.2-green">
 
 A web-based application that allows users to share text and files in real-time through secure, encrypted sessions.
 
@@ -33,7 +33,7 @@ A web-based application that allows users to share text and files in real-time t
 
 Tired of sharing text / files across different computers? Try this clippy!
 
-- **Session-based sharing**: Type an ID and press Connect — the server decides: a live ID joins that session, a free one creates it under that name, and an empty field creates one with a generated ID. Each address, or each IPv6 /64, may create 3 sessions per 15 seconds (`CREATE_RATE_LIMIT`, `CREATE_RATE_WINDOW_SECONDS`); joining is never limited. Behind a proxy other than the bundled nginx, list it in `TRUSTED_PROXIES` so callers are told apart. Server-minted IDs leave out `i`, `o`, `e`, `0` and `1`, so an ID survives being read aloud or copied by eye; name your own and any of `a-z0-9` is fair game. The ID field is a password input so the OS drops out of a Chinese IME on focus — the value stays visible — and a share link pasted into it leaves just its ID
+- **Session-based sharing**: Type an ID and press Connect — the server decides: a live ID joins that session, a free one creates it under that name, and an empty field creates one with a generated ID. Each address, or each IPv6 /64, may create 3 sessions per 15 seconds (`CREATE_RATE_LIMIT`, `CREATE_RATE_WINDOW_SECONDS`); joining is never limited. To tell callers apart behind a proxy of your own, the image believes the `X-Forwarded-For` of any private address; set `REAL_IP_FROM` to the proxy's addresses when it has public ones (Cloudflare), or to narrow that down. `TRUSTED_PROXIES` is for running the backend without the bundled nginx. Server-minted IDs leave out `i`, `o`, `e`, `0` and `1`, so an ID survives being read aloud or copied by eye; name your own and any of `a-z0-9` is fair game. The ID field is a password input so the OS drops out of a Chinese IME on focus — the value stays visible — and a share link pasted into it leaves just its ID
 - **Public Clippys**: The padlock beside the QR code lists a session on the home page or keeps it private, where joining takes the ID; every session starts private. The pencil beside it decides who can change the content: only the host, which is where every session starts, or everyone in it. While only the host can edit, curl uploads are refused and the host seat is never handed on while its holder is offline. The five newest published sessions appear on the home page with name, ID, creation time and last update, and they appear and disappear live over a WebSocket
 - **Encrypted payloads**: Each session uses a 256-bit AES-GCM key derived client-side from the connection ID (SHA-256 KDF). All block content is encrypted before it leaves the browser, so the backend only ever sees ciphertext. The server issues the ID and could derive the key too — this is encrypted-at-rest and on-the-wire, not strict end-to-end against a malicious server
 - **Real-time collaboration**: See blocks appear instantly when other users create them
@@ -77,6 +77,8 @@ bash setup.sh
 
 The script will prompt you for the base URL, port, upload size limit, and connection ID length, then start the service.
 
+Anywhere but `http://localhost`, Clippy has to be served over HTTPS, for instance from a reverse proxy in front of it: browsers only allow the encryption it relies on in a secure context.
+
 To build from source instead, see [Local Development](#local-development-).
 
 ---
@@ -110,7 +112,7 @@ npm install
 npm run dev
 ```
 
-Vite's dev server proxies `/api`, `/ws`, and `/r/` to the backend at `localhost:8123`.
+Vite's dev server proxies `/api`, `/ws`, `/r/`, and `/u/` to the backend at `localhost:8123`.
 
 The FastAPI docs are available at `http://localhost:8123/api/v2/docs`.
 
